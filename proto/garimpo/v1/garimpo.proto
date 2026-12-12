@@ -1,6 +1,8 @@
 syntax = "proto3";
 package garimpo.v1;
 
+import "google/protobuf/empty.proto";
+
 service GarimpoService {
   rpc Ping(PingRequest) returns (PingResponse);
 }
@@ -9,4 +11,17 @@ message PingRequest {}
 
 message PingResponse {
   string message = 1;
+}
+
+enum TestKind {
+  TEST_KIND_UNSPECIFIED = 0;
+  TEST_KIND_FUZZ = 1;
+  TEST_KIND_MUTATION = 2;
+}
+
+message TestKindChoice {
+  oneof kind {
+    google.protobuf.Empty fuzz = 1;
+    google.protobuf.Empty mutation = 2;
+  }
 }

@@ -1,0 +1,107 @@
+syntax = "proto3";
+package garimpo.v1;
+
+import "garimpo/v1/garimpo.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+service SlotsService {
+  rpc BookSlot(BookSlotRequest) returns (BookSlotResponse);
+  rpc ListSlots(ListSlotsRequest) returns (ListSlotsResponse);
+  rpc CancelSlot(CancelSlotRequest) returns (CancelSlotResponse);
+  rpc GetScheduleWindow(GetScheduleWindowRequest) returns (GetScheduleWindowResponse);
+}
+
+enum SlotStatus {
+  SLOT_STATUS_UNSPECIFIED = 0;
+  SLOT_STATUS_SCHEDULED = 1;
+  SLOT_STATUS_ACTIVE = 2;
+  SLOT_STATUS_COMPLETED = 3;
+  SLOT_STATUS_CANCELLED = 4;
+}
+
+message SlotStatusChoice {
+  oneof status {
+    google.protobuf.Empty scheduled = 1;
+    google.protobuf.Empty active = 2;
+    google.protobuf.Empty completed = 3;
+    google.protobuf.Empty cancelled = 4;
+  }
+}
+
+message BookSlotRequest {
+  string capacity_unit = 1;
+  string project_public_id = 2;
+  TestKindChoice kind = 3;
+  google.protobuf.Timestamp starts_at = 4;
+  google.protobuf.Timestamp ends_at = 5;
+  string commit_ref = 6;
+}
+
+message BookSlotResponse {
+  Slot slot = 1;
+}
+
+message ListSlotsRequest {
+  optional google.protobuf.Timestamp from = 1;
+  optional google.protobuf.Timestamp to = 2;
+  optional string project_public_id = 3;
+  optional string capacity_unit = 4;
+  optional SlotStatusChoice status = 5;
+  optional int64 after = 6;
+  optional uint32 limit = 7;
+}
+
+message ListSlotsResponse {
+  repeated Slot slots = 1;
+  optional int64 next_after = 2;
+}
+
+message CancelSlotRequest {
+  string public_id = 1;
+}
+
+message CancelSlotResponse {
+  Slot slot = 1;
+}
+
+message GetScheduleWindowRequest {
+  google.protobuf.Timestamp from = 1;
+  google.protobuf.Timestamp to = 2;
+  optional string capacity_unit = 3;
+}
+
+message GetScheduleWindowResponse {
+  CapacityBudget budget = 1;
+  repeated Slot slots = 2;
+  repeated UtilizationPoint utilization = 3;
+}
+
+message Slot {
+  string public_id = 1;
+  string capacity_unit = 2;
+  string project_public_id = 3;
+  string project_slug = 4;
+  TestKind kind = 5;
+  google.protobuf.Timestamp starts_at = 6;
+  google.protobuf.Timestamp ends_at = 7;
+  string commit_ref = 8;
+  SlotStatus status = 9;
+  string created_by_admin_public_id = 10;
+  google.protobuf.Timestamp created_at = 11;
+  google.protobuf.Timestamp cancelled_at = 12;
+}
+
+message CapacityBudget {
+  int32 cpu_millicores = 1;
+  int32 memory_mib = 2;
+  int32 max_concurrent_jobs = 3;
+  repeated string capacity_units = 4;
+}
+
+message UtilizationPoint {
+  google.protobuf.Timestamp at = 1;
+  int32 allocated_cpu_millicores = 2;
+  int32 allocated_memory_mib = 3;
+  int32 active_slots = 4;
+}

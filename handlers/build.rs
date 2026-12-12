@@ -21,23 +21,32 @@ const PROTO_FILES_MAX: usize = 64;
 
 struct Package {
     name: &'static str,
-    file: &'static str,
+    files: &'static [&'static str],
     proto: &'static str,
     module: &'static str,
     debug: bool,
 }
 
+const GARIMPO_V1_FILES: [&str; 4] = [
+    "../proto/garimpo/v1/garimpo.proto",
+    "../proto/garimpo/v1/projects.proto",
+    "../proto/garimpo/v1/slots.proto",
+    "../proto/garimpo/v1/runs.proto",
+];
+
+const ADMIN_V1_FILES: [&str; 1] = ["../proto/garimpo/admin/v1/admin.proto"];
+
 const PACKAGES: [Package; 2] = [
     Package {
         name: "garimpo.v1",
-        file: "../proto/garimpo/v1/garimpo.proto",
+        files: &GARIMPO_V1_FILES,
         proto: "crate::proto",
         module: "public",
         debug: true,
     },
     Package {
         name: ADMIN_PACKAGE,
-        file: "../proto/garimpo/admin/v1/admin.proto",
+        files: &ADMIN_V1_FILES,
         proto: "crate::proto::admin",
         module: "admin",
         debug: false,
@@ -68,7 +77,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     found.sort();
-    let mut listed: Vec<String> = PACKAGES.iter().map(|package| package.file.to_owned()).collect();
+    let mut listed: Vec<String> = PACKAGES
+        .iter()
+        .flat_map(|package| package.files.iter().copied())
+        .map(str::to_owned)
+        .collect();
     listed.sort();
     if found != listed {
         let unlisted: Vec<&str> =
@@ -89,7 +102,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let configured = if package.debug { configured } else { configured.skip_debug(["."]) };
         configured
             .file_descriptor_set_path(&descriptors_path)
-            .compile_protos(&[package.file], &[PROTO_ROOT])?;
+            .compile_protos(package.files, &[PROTO_ROOT])?;
 
         let descriptors = std::fs::read(&descriptors_path)?;
         whole_package(&mut whole, package, &descriptors)?;

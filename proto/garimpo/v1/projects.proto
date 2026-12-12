@@ -1,0 +1,107 @@
+syntax = "proto3";
+package garimpo.v1;
+
+import "garimpo/v1/garimpo.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+service ProjectsService {
+  rpc UpsertProject(UpsertProjectRequest) returns (UpsertProjectResponse);
+  rpc ImportProjectConfig(ImportProjectConfigRequest) returns (ImportProjectConfigResponse);
+  rpc ListProjects(ListProjectsRequest) returns (ListProjectsResponse);
+  rpc GetProject(GetProjectRequest) returns (GetProjectResponse);
+  rpc ArchiveProject(ArchiveProjectRequest) returns (ArchiveProjectResponse);
+  rpc SetTargetEnabled(SetTargetEnabledRequest) returns (SetTargetEnabledResponse);
+}
+
+message UpsertProjectRequest {
+  string slug = 1;
+  string repo_url = 2;
+  string default_branch = 3;
+}
+
+message UpsertProjectResponse {
+  Project project = 1;
+}
+
+message ImportProjectConfigRequest {
+  string config_toml = 1;
+}
+
+message ImportProjectConfigResponse {
+  Project project = 1;
+  repeated Target targets = 2;
+}
+
+message ListProjectsRequest {
+  bool include_archived = 1;
+  optional int64 after = 2;
+  optional uint32 limit = 3;
+}
+
+message ListProjectsResponse {
+  repeated ProjectWithTargets projects = 1;
+  optional int64 next_after = 2;
+}
+
+message GetProjectRequest {
+  oneof lookup {
+    string public_id = 1;
+    string slug = 2;
+  }
+}
+
+message GetProjectResponse {
+  Project project = 1;
+  repeated Target targets = 2;
+}
+
+message ArchiveProjectRequest {
+  string public_id = 1;
+}
+
+message ArchiveProjectResponse {
+  Project project = 1;
+}
+
+message SetTargetEnabledRequest {
+  string target_public_id = 1;
+  oneof switch {
+    google.protobuf.Empty on = 2;
+    google.protobuf.Empty off = 3;
+  }
+}
+
+message SetTargetEnabledResponse {
+  Target target = 1;
+}
+
+message Project {
+  string public_id = 1;
+  string slug = 2;
+  string repo_url = 3;
+  string default_branch = 4;
+  string config_toml = 5;
+  google.protobuf.Timestamp created_at = 6;
+  google.protobuf.Timestamp updated_at = 7;
+  google.protobuf.Timestamp archived_at = 8;
+}
+
+message Target {
+  string public_id = 1;
+  string project_public_id = 2;
+  string name = 3;
+  TestKind kind = 4;
+  string image = 5;
+  int32 cpu_millicores = 6;
+  int32 memory_mib = 7;
+  int32 default_duration_seconds = 8;
+  bool enabled = 9;
+  google.protobuf.Timestamp created_at = 10;
+  google.protobuf.Timestamp updated_at = 11;
+}
+
+message ProjectWithTargets {
+  Project project = 1;
+  repeated Target targets = 2;
+}
