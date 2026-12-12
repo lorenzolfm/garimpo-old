@@ -75,6 +75,7 @@ workspace = true
 
 [workspace]
 members = [
+  "artifacts",
   "blind_index",
   "database",
   "database_runtime",
