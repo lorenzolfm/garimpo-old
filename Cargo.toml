@@ -75,6 +75,7 @@ workspace = true
 
 [workspace]
 members = [
+  "artifacts",
   "blind_index",
   "database",
   "database_runtime",
@@ -105,6 +106,7 @@ argon2 = { version = "0.6.0", features = [
   "password-hash",
   "zeroize",
 ], default-features = false }
+artifacts = { path = "artifacts" }
 async-trait = { version = "0.1.92", default-features = false }
 axum = { version = "0.8.9", features = [
   "http1",
