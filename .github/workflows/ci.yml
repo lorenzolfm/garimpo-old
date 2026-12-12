@@ -31,8 +31,7 @@ jobs:
         with:
           primary-key: >-
             nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
-            'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '**/*.rs',
-            'proto/**', '**/clippy.toml', 'rustfmt.toml', '.config/nextest.toml') }}
+            'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml') }}
           restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
           save: ${{ github.ref == 'refs/heads/main' }}
           gc-max-store-size: 0
@@ -159,9 +158,7 @@ jobs:
         with:
           primary-key: >-
             nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
-            'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '**/*.rs',
-            'proto/**', '**/clippy.toml', 'rustfmt.toml', '.config/nextest.toml',
-            'migrations/**') }}
+            'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml') }}
           restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
           save: ${{ github.ref == 'refs/heads/main' }}
           gc-max-store-size: 0
@@ -316,7 +313,7 @@ jobs:
             'flake.lock', 'nix/**', 'rust-toolchain.toml') }}
           restore-prefixes-first-match: |-
             nix-checks-${{ runner.os }}-${{ runner.arch }}-
-            nix-clippy-${{ runner.os }}-${{ runner.arch }}-
+            nix-package-${{ runner.os }}-${{ runner.arch }}-
           save: false
 
       - name: Mutants
