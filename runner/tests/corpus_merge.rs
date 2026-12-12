@@ -220,6 +220,25 @@ fn rejects_invalid_binary_paths_and_writable_mount_executables() {
         );
     }
 
+    let mut exact_max = sample_request();
+    exact_max.binary_path = format!(
+        "/{}/{}/{}/{}",
+        "a".repeat(runner::corpus_merge::MERGE_SEGMENT_BYTES_MAX),
+        "b".repeat(runner::corpus_merge::MERGE_SEGMENT_BYTES_MAX),
+        "c".repeat(runner::corpus_merge::MERGE_SEGMENT_BYTES_MAX),
+        "d".repeat(runner::corpus_merge::MERGE_SEGMENT_BYTES_MAX),
+    );
+    assert_eq!(exact_max.binary_path.len(), runner::corpus_merge::BINARY_PATH_BYTES_MAX);
+    assert!(runner::build_merge_run_spec(&exact_max).is_ok());
+
+    let mut overlong_segment = sample_request();
+    overlong_segment.binary_path =
+        format!("/{}", "a".repeat(runner::corpus_merge::MERGE_SEGMENT_BYTES_MAX + 1));
+    assert!(matches!(
+        runner::build_merge_run_spec(&overlong_segment),
+        Err(runner::RunnerError::InvalidSpec { field: "binary_path", .. }),
+    ));
+
     let mut too_long = sample_request();
     too_long.binary_path = format!(
         "/{}/{}/{}/{}/{}",
@@ -335,6 +354,41 @@ fn rejects_unsafe_source_staging_and_control_paths() {
             "expected data_mount_path {bad_mount:?} to be rejected",
         );
     }
+
+    let simple_prefix_len =
+        runner::corpus_merge::STAGING_DIR_PREFIX.len() + base.run_id.simple().to_string().len() + 1;
+    let max_staging_target =
+        "t".repeat(runner::corpus_merge::MERGE_SEGMENT_BYTES_MAX - simple_prefix_len);
+    let mut exact_staging = sample_request();
+    exact_staging.target_name = max_staging_target.clone();
+    exact_staging.source_corpus_path = format!("/data/projects/elo/corpus/{max_staging_target}");
+    exact_staging.staging_corpus_path = format!(
+        "/data/projects/elo/corpus/.merge-{}-{max_staging_target}",
+        exact_staging.run_id.simple(),
+    );
+    assert!(runner::build_merge_run_spec(&exact_staging).is_ok());
+
+    exact_staging.merge_control_file =
+        Some(format!("{}.control", exact_staging.staging_corpus_path));
+    assert!(matches!(
+        runner::build_merge_run_spec(&exact_staging),
+        Err(runner::RunnerError::InvalidSpec { field: "merge_control_file", .. }),
+    ));
+
+    let overlong_staging_target =
+        "t".repeat(runner::corpus_merge::MERGE_SEGMENT_BYTES_MAX - simple_prefix_len + 1);
+    let mut overlong_staging = sample_request();
+    overlong_staging.target_name = overlong_staging_target.clone();
+    overlong_staging.source_corpus_path =
+        format!("/data/projects/elo/corpus/{overlong_staging_target}");
+    overlong_staging.staging_corpus_path = format!(
+        "/data/projects/elo/corpus/.merge-{}-{overlong_staging_target}",
+        overlong_staging.run_id.simple(),
+    );
+    assert!(matches!(
+        runner::build_merge_run_spec(&overlong_staging),
+        Err(runner::RunnerError::InvalidSpec { field: "staging_corpus_path", .. }),
+    ));
 }
 
 #[test]
@@ -360,6 +414,23 @@ fn rejects_invalid_slugs_images_and_over_budget_resources() {
             "target_name {bad:?}",
         );
     }
+
+    let max_slug = "p".repeat(runner::corpus_merge::MERGE_SEGMENT_BYTES_MAX);
+    let mut exact_slug = sample_request();
+    exact_slug.project_slug = max_slug.clone();
+    exact_slug.source_corpus_path = format!("/data/projects/{max_slug}/corpus/cbor_reader");
+    exact_slug.staging_corpus_path = format!(
+        "/data/projects/{max_slug}/corpus/.merge-{}-cbor_reader",
+        exact_slug.run_id.simple(),
+    );
+    assert!(runner::build_merge_run_spec(&exact_slug).is_ok());
+
+    let mut overlong_slug = sample_request();
+    overlong_slug.project_slug = "p".repeat(runner::corpus_merge::MERGE_SEGMENT_BYTES_MAX + 1);
+    assert!(matches!(
+        runner::build_merge_run_spec(&overlong_slug),
+        Err(runner::RunnerError::InvalidSpec { field: "project_slug", .. }),
+    ));
 
     for bad_image in ["", "   ", "-flag-image", "ghcr.io/bad image:latest", "img\nnewline"] {
         let mut request = sample_request();

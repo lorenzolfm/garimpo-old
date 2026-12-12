@@ -24,10 +24,10 @@ fn base_stats() -> artifacts::corpus::CorpusStats {
 #[test]
 fn policy_validates_exact_bounds_and_serde_deserialization() {
     let default = artifacts::corpus::MinimizationPolicy::default();
-    assert_eq!(default.max_runs_since_merge(), artifacts::corpus::DEFAULT_MAX_RUNS_SINCE_MERGE);
-    assert_eq!(default.max_entries(), artifacts::corpus::DEFAULT_MAX_ENTRIES);
-    assert_eq!(default.max_total_bytes(), artifacts::corpus::DEFAULT_MAX_TOTAL_BYTES);
-    assert_eq!(default.min_interval_seconds(), artifacts::corpus::DEFAULT_MIN_INTERVAL_SECONDS);
+    assert_eq!(default.max_runs_since_merge(), 10);
+    assert_eq!(default.max_entries(), 10_000);
+    assert_eq!(default.max_total_bytes(), 67_108_864);
+    assert_eq!(default.min_interval_seconds(), 86_400);
 
     let min_valid = artifacts::corpus::MinimizationPolicy::new(1, 1, 1, 0).unwrap();
     assert_eq!(min_valid.max_runs_since_merge(), 1);
@@ -36,10 +36,10 @@ fn policy_validates_exact_bounds_and_serde_deserialization() {
     assert_eq!(min_valid.min_interval_seconds(), 0);
 
     let max_valid = artifacts::corpus::MinimizationPolicy::new(
-        artifacts::corpus::MAX_RUNS_SINCE_MERGE_LIMIT,
-        artifacts::corpus::MAX_ENTRIES_LIMIT,
-        artifacts::corpus::MAX_TOTAL_BYTES_LIMIT,
-        artifacts::corpus::MIN_INTERVAL_SECONDS_LIMIT,
+        100_000,
+        100_000_000,
+        1_099_511_627_776,
+        31_536_000,
     )
     .unwrap();
     let encoded = serde_json::to_string(&max_valid).unwrap();
@@ -51,15 +51,10 @@ fn policy_validates_exact_bounds_and_serde_deserialization() {
         Err(artifacts::corpus::MinimizationPolicyError::ZeroRunsThreshold),
     );
     assert_eq!(
-        artifacts::corpus::MinimizationPolicy::new(
-            artifacts::corpus::MAX_RUNS_SINCE_MERGE_LIMIT + 1,
-            1,
-            1,
-            0,
-        ),
+        artifacts::corpus::MinimizationPolicy::new(100_001, 1, 1, 0),
         Err(artifacts::corpus::MinimizationPolicyError::RunsThresholdTooHigh {
-            value: artifacts::corpus::MAX_RUNS_SINCE_MERGE_LIMIT + 1,
-            max: artifacts::corpus::MAX_RUNS_SINCE_MERGE_LIMIT,
+            value: 100_001,
+            max: 100_000,
         }),
     );
     assert_eq!(
@@ -67,15 +62,10 @@ fn policy_validates_exact_bounds_and_serde_deserialization() {
         Err(artifacts::corpus::MinimizationPolicyError::ZeroEntriesThreshold),
     );
     assert_eq!(
-        artifacts::corpus::MinimizationPolicy::new(
-            1,
-            artifacts::corpus::MAX_ENTRIES_LIMIT + 1,
-            1,
-            0,
-        ),
+        artifacts::corpus::MinimizationPolicy::new(1, 100_000_001, 1, 0),
         Err(artifacts::corpus::MinimizationPolicyError::EntriesThresholdTooHigh {
-            value: artifacts::corpus::MAX_ENTRIES_LIMIT + 1,
-            max: artifacts::corpus::MAX_ENTRIES_LIMIT,
+            value: 100_000_001,
+            max: 100_000_000,
         }),
     );
     assert_eq!(
@@ -83,27 +73,17 @@ fn policy_validates_exact_bounds_and_serde_deserialization() {
         Err(artifacts::corpus::MinimizationPolicyError::ZeroBytesThreshold),
     );
     assert_eq!(
-        artifacts::corpus::MinimizationPolicy::new(
-            1,
-            1,
-            artifacts::corpus::MAX_TOTAL_BYTES_LIMIT + 1,
-            0,
-        ),
+        artifacts::corpus::MinimizationPolicy::new(1, 1, 1_099_511_627_777, 0),
         Err(artifacts::corpus::MinimizationPolicyError::BytesThresholdTooHigh {
-            value: artifacts::corpus::MAX_TOTAL_BYTES_LIMIT + 1,
-            max: artifacts::corpus::MAX_TOTAL_BYTES_LIMIT,
+            value: 1_099_511_627_777,
+            max: 1_099_511_627_776,
         }),
     );
     assert_eq!(
-        artifacts::corpus::MinimizationPolicy::new(
-            1,
-            1,
-            1,
-            artifacts::corpus::MIN_INTERVAL_SECONDS_LIMIT + 1,
-        ),
+        artifacts::corpus::MinimizationPolicy::new(1, 1, 1, 31_536_001),
         Err(artifacts::corpus::MinimizationPolicyError::IntervalTooLong {
-            value: artifacts::corpus::MIN_INTERVAL_SECONDS_LIMIT + 1,
-            max: artifacts::corpus::MIN_INTERVAL_SECONDS_LIMIT,
+            value: 31_536_001,
+            max: 31_536_000,
         }),
     );
 
@@ -230,13 +210,16 @@ fn empty_corpus_and_inconsistent_stats_are_handled() {
         runs_since_last_merge: 0,
         ..base_stats()
     };
+    let inconsistent_err =
+        artifacts::corpus::plan_minimization(policy, &inconsistent, now, "run-011").unwrap_err();
     assert_eq!(
-        artifacts::corpus::plan_minimization(policy, &inconsistent, now, "run-011"),
-        Err(artifacts::corpus::MinimizationPlanError::InconsistentStats {
+        inconsistent_err,
+        artifacts::corpus::MinimizationPlanError::InconsistentStats {
             entry_count: 0,
             total_bytes: 1,
-        }),
+        },
     );
+    assert!(std::error::Error::source(&inconsistent_err).is_none());
 
     let zero_byte_entry = artifacts::corpus::CorpusStats {
         entry_count: 1,
@@ -376,15 +359,18 @@ fn invalid_paths_and_overlong_staging_segments_are_rejected_even_when_below_thre
     assert_eq!(plan.merge_control_file().file_name().len(), artifacts::layout::SEGMENT_BYTES_MAX);
 
     stats.target = "t1234".to_owned();
+    let too_long_err =
+        artifacts::corpus::plan_minimization(policy, &stats, now, &max_run_id).unwrap_err();
     assert_eq!(
-        artifacts::corpus::plan_minimization(policy, &stats, now, &max_run_id),
-        Err(artifacts::corpus::MinimizationPlanError::InvalidPath(
+        too_long_err,
+        artifacts::corpus::MinimizationPlanError::InvalidPath(
             artifacts::layout::PathError::TooLong {
                 len: artifacts::layout::SEGMENT_BYTES_MAX + 1,
                 max: artifacts::layout::SEGMENT_BYTES_MAX,
             },
-        )),
+        ),
     );
+    assert!(std::error::Error::source(&too_long_err).is_some());
 }
 
 #[test]
