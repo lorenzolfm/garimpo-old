@@ -1,0 +1,16 @@
+/target
+/result
+/result-*
+/.direnv
+/mutants.out*
+/.envrc.local
+/.env.override
+/.postgres
+/migrations/.diesel_lock
+/fuzz/artifacts
+/fuzz/coverage
+/frontend/node_modules
+/frontend/build
+/frontend/.svelte-kit
+/frontend/src/lib/proto/*
+!/frontend/src/lib/proto/.gitkeep
