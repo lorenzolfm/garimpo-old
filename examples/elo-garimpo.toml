@@ -1,0 +1,119 @@
+[project]
+slug = "elo"
+repo_url = "https://github.com/lorenzolfm/elo"
+default_branch = "main"
+description = "A Bitcoin node daemon"
+
+[triggers]
+on_push = false
+on_pull_request = false
+branches = ["main"]
+
+[[fuzz_targets]]
+name = "machines"
+image = "ghcr.io/lorenzolfm/elo-fuzz:main"
+binary = "/targets/machines"
+nix_flake_attr = "elo-fuzz-image"
+seed_corpus_dir = "/corpus/machines"
+max_len = 4096
+timeout_seconds = 30
+default_duration_seconds = 3600
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[fuzz_targets]]
+name = "compact_size"
+image = "ghcr.io/lorenzolfm/elo-fuzz:main"
+binary = "/targets/compact_size"
+nix_flake_attr = "elo-fuzz-image"
+seed_corpus_dir = "/corpus/compact_size"
+max_len = 4096
+timeout_seconds = 30
+default_duration_seconds = 300
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[fuzz_targets]]
+name = "frame"
+image = "ghcr.io/lorenzolfm/elo-fuzz:main"
+binary = "/targets/frame"
+nix_flake_attr = "elo-fuzz-image"
+seed_corpus_dir = "/corpus/frame"
+max_len = 4096
+timeout_seconds = 30
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[fuzz_targets]]
+name = "headers"
+image = "ghcr.io/lorenzolfm/elo-fuzz:main"
+binary = "/targets/headers"
+nix_flake_attr = "elo-fuzz-image"
+seed_corpus_dir = "/corpus/headers"
+max_len = 4096
+timeout_seconds = 30
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[fuzz_targets]]
+name = "version"
+image = "ghcr.io/lorenzolfm/elo-fuzz:main"
+binary = "/targets/version"
+nix_flake_attr = "elo-fuzz-image"
+seed_corpus_dir = "/corpus/version"
+max_len = 4096
+timeout_seconds = 30
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[fuzz_targets]]
+name = "block"
+image = "ghcr.io/lorenzolfm/elo-fuzz:main"
+binary = "/targets/block"
+nix_flake_attr = "elo-fuzz-image"
+seed_corpus_dir = "/corpus/block"
+max_len = 4096
+timeout_seconds = 30
+default_duration_seconds = 3600
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[fuzz_targets]]
+name = "utxo"
+image = "ghcr.io/lorenzolfm/elo-fuzz:main"
+binary = "/targets/utxo"
+nix_flake_attr = "elo-fuzz-image"
+seed_corpus_dir = "/corpus/utxo"
+max_len = 4096
+timeout_seconds = 30
+default_duration_seconds = 3600
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[mutation_targets]]
+name = "elo-mutants"
+image = "ghcr.io/lorenzolfm/elo-mutants:main"
+tool = "cargo_mutants"
+package = "elo"
+scope = ["--jobs", "2"]
+default_duration_seconds = 7200
+default_overrun_policy = "allow_overrun"
+cpu_millicores = 4000
+memory_mib = 4096
