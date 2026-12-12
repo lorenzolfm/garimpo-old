@@ -14,6 +14,16 @@ let
     text = ''
       umask 077
 
+      readonly SEGMENT_BYTES_MAX=255
+      readonly PATH_BYTES_MAX=4096
+      readonly CRASH_KIND_BYTES_MAX=9
+      readonly SHA256_HEX_LEN=64
+      readonly LOG_TAIL_BYTES_MAX=1048576
+      readonly CRASH_ARTIFACTS_MAX=4096
+      readonly CORPUS_FILES_MAX=100000
+      readonly MUTATION_DIFFS_MAX=100000
+      readonly WAIT_INTERRUPTS_MAX=1024
+
       die() {
         local code="$1"
         shift
@@ -22,12 +32,14 @@ let
       }
 
       validate_segment() {
+        local LC_ALL=C
         local name="$1" value="$2"
+        [ -n "$name" ] || die 1 "internal invariant: empty segment name"
         if [ -z "$value" ]; then
           die 64 "$name must not be empty"
         fi
-        if [ "''${#value}" -gt 255 ]; then
-          die 64 "$name exceeds 255 bytes"
+        if [ "''${#value}" -gt "$SEGMENT_BYTES_MAX" ]; then
+          die 64 "$name exceeds $SEGMENT_BYTES_MAX bytes"
         fi
         if [[ "$value" == *".."* ]] || [[ "$value" == *"/"* ]] || [[ "$value" == *"\\"* ]]; then
           die 64 "$name contains forbidden path characters: $value"
@@ -38,13 +50,20 @@ let
         if [[ ! "$value" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
           die 64 "$name is not a valid path segment: $value"
         fi
+        [ "''${#value}" -ge 1 ] || die 1 "internal invariant: empty validated segment"
+        [ "''${#value}" -le "$SEGMENT_BYTES_MAX" ] ||
+          die 1 "internal invariant: segment exceeds max bytes"
       }
 
-      normalized_dir=""
       normalize_abs_dir() {
+        local LC_ALL=C
         local name="$1" value="$2"
+        [ -n "$name" ] || die 1 "internal invariant: empty directory variable name"
         if [ -z "$value" ]; then
           die 64 "$name must not be empty"
+        fi
+        if [ "''${#value}" -gt "$PATH_BYTES_MAX" ]; then
+          die 64 "$name exceeds $PATH_BYTES_MAX bytes"
         fi
         if [[ "$value" != /* ]]; then
           die 64 "$name must be an absolute path: $value"
@@ -52,25 +71,77 @@ let
         if [[ "$value" =~ [[:space:][:cntrl:]] ]] || [[ "$value" == *"\\"* ]]; then
           die 64 "$name contains whitespace, control characters, or backslashes"
         fi
-        while [ "$value" != "/" ] && [[ "$value" == */ ]]; do
-          value="''${value%/}"
-        done
+        if [[ "$value" == *"//"* ]]; then
+          die 64 "$name contains empty segments: $value"
+        fi
         if [ "$value" = "/" ]; then
           die 64 "$name must not be /"
         fi
+        if [[ "$value" == */ ]]; then
+          value="''${value%/}"
+        fi
+        if [ -z "$value" ] || [ "$value" = "/" ]; then
+          die 64 "$name must not be /"
+        fi
         case "$value/" in
-          *"/../"* | *"/./"* | *"//"*)
-            die 64 "$name contains traversal or empty segments: $value"
+          *"/../"* | *"/./"*)
+            die 64 "$name contains traversal segments: $value"
             ;;
         esac
-        normalized_dir="$value"
+        [[ "$value" == /* ]] || die 1 "internal invariant: normalized path is not absolute"
+        [[ "$value" != */ ]] || die 1 "internal invariant: normalized path ends with /"
+        printf '%s' "$value"
+      }
+
+      reject_overlapping_dirs() {
+        local left_name="$1" left="$2" right_name="$3" right="$4"
+        [[ "$left" == /* ]] || die 1 "internal invariant: left path is not absolute"
+        [[ "$right" == /* ]] || die 1 "internal invariant: right path is not absolute"
+        if [ "$left" = "$right" ] || [[ "$left" == "$right/"* ]] ||
+          [[ "$right" == "$left/"* ]]; then
+          die 64 "$left_name ($left) and $right_name ($right) must not overlap"
+        fi
       }
 
       validate_positive_int() {
+        local LC_ALL=C
         local name="$1" value="$2"
+        [ -n "$name" ] || die 1 "internal invariant: empty integer variable name"
         if [[ ! "$value" =~ ^[1-9][0-9]*$ ]] || [ "''${#value}" -gt 9 ]; then
           die 64 "$name must be a positive integer: $value"
         fi
+        [ "$value" -ge 1 ] || die 1 "internal invariant: integer not positive"
+      }
+
+      validate_fuzz_commit() {
+        local LC_ALL=C
+        local target_name="$1" value="$2" max_crash_name_len
+        [ -n "$target_name" ] || die 1 "internal invariant: empty target name"
+        if [[ ! "$value" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+          die 64 "GARIMPO_COMMIT_SHA must be 7-40 hex characters for fuzz runs: $value"
+        fi
+        max_crash_name_len=$((
+          ''${#target_name} + 1 + ''${#value} + 1 + CRASH_KIND_BYTES_MAX + 1 + SHA256_HEX_LEN
+        ))
+        if [ "$max_crash_name_len" -gt "$SEGMENT_BYTES_MAX" ]; then
+          die 64 "target and commit exceed maximum crash filename length ($SEGMENT_BYTES_MAX bytes)"
+        fi
+        printf '%s' "''${value,,}"
+      }
+
+      is_cargo_mutants_cmd() {
+        [ "$#" -ge 2 ] && { [ "$1" = "cargo" ] || [[ "$1" == */cargo ]]; } && [ "$2" = "mutants" ]
+      }
+
+      reject_fuzzer_override() {
+        local arg
+        for arg in "$@"; do
+          case "$arg" in
+            -artifact_prefix | -artifact_prefix=* | -max_total_time | -max_total_time=*)
+              die 64 "do not pass $arg; garimpo-job-run manages budget and artifact_prefix"
+              ;;
+          esac
+        done
       }
 
       reject_output_override() {
@@ -87,21 +158,48 @@ let
 
       atomic_copy() {
         local src="$1" dst="$2" dst_dir tmp_dst
+        [ -n "$src" ] || die 1 "internal invariant: atomic_copy empty source"
+        [ -n "$dst" ] || die 1 "internal invariant: atomic_copy empty destination"
+        [[ "$dst" == /* ]] || die 1 "internal invariant: atomic_copy destination not absolute"
+        if [ -L "$src" ] || [ ! -f "$src" ]; then
+          die 1 "refusing to copy symlink or non-regular source: $src"
+        fi
+        if [ -L "$dst" ] || [ -d "$dst" ]; then
+          die 1 "refusing to overwrite symlink or directory destination: $dst"
+        fi
         dst_dir="''${dst%/*}"
-        mkdir -p -- "$dst_dir"
+        mkdir --parents -- "$dst_dir"
         tmp_dst="$(mktemp "$dst_dir/.tmp.XXXXXX")"
         if ! cp -- "$src" "$tmp_dst"; then
-          rm -f -- "$tmp_dst"
+          rm --force -- "$tmp_dst"
           return 1
         fi
-        if ! mv -f -- "$tmp_dst" "$dst"; then
-          rm -f -- "$tmp_dst"
+        if ! mv --force --no-target-directory -- "$tmp_dst" "$dst"; then
+          rm --force -- "$tmp_dst"
           return 1
+        fi
+        if [ -L "$dst" ] || [ ! -f "$dst" ]; then
+          die 1 "internal invariant: atomic_copy destination invalid after rename: $dst"
         fi
       }
 
+      sha256_file() {
+        local LC_ALL=C
+        local path="$1" sha
+        if [ -L "$path" ] || [ ! -f "$path" ]; then
+          die 1 "refusing to hash symlink or non-regular file: $path"
+        fi
+        sha="$(sha256sum < "$path" | cut --delimiter=' ' --fields=1)"
+        if [[ ! "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+          die 1 "internal invariant: invalid sha256 digest: $sha"
+        fi
+        printf '%s' "$sha"
+      }
+
       classify_crash() {
+        local LC_ALL=C
         local filename="$1" log_file="$2"
+        [ -n "$filename" ] || die 1 "internal invariant: empty crash filename"
         case "$filename" in
           oom-*)
             printf 'oom'
@@ -121,29 +219,32 @@ let
             ;;
         esac
         if [ -s "$log_file" ]; then
-          if grep --quiet --fixed-strings 'panicked at ' -- "$log_file"; then
+          if grep --text --quiet --fixed-strings 'panicked at ' -- "$log_file"; then
             printf 'panic'
             return 0
           fi
-          if grep --quiet --fixed-strings 'ERROR: AddressSanitizer:' -- "$log_file" ||
-            grep --quiet --fixed-strings 'SUMMARY: AddressSanitizer:' -- "$log_file" ||
-            grep --quiet --fixed-strings 'runtime error:' -- "$log_file"; then
+          if grep --text --quiet --fixed-strings 'ERROR: AddressSanitizer:' -- "$log_file" ||
+            grep --text --quiet --fixed-strings 'SUMMARY: AddressSanitizer:' -- "$log_file" ||
+            grep --text --quiet --fixed-strings 'runtime error:' -- "$log_file"; then
             printf 'asan'
             return 0
           fi
-          if grep --quiet --fixed-strings 'ERROR: libFuzzer: out-of-memory' -- "$log_file" ||
-            grep --quiet --fixed-strings 'SUMMARY: libFuzzer: out-of-memory' -- "$log_file"; then
+          if grep --text --quiet --fixed-strings \
+            'ERROR: libFuzzer: out-of-memory' -- "$log_file" ||
+            grep --text --quiet --fixed-strings \
+              'SUMMARY: libFuzzer: out-of-memory' -- "$log_file"; then
             printf 'oom'
             return 0
           fi
-          if grep --quiet --fixed-strings 'ERROR: libFuzzer: timeout' -- "$log_file" ||
-            grep --quiet --fixed-strings 'SUMMARY: libFuzzer: timeout' -- "$log_file" ||
-            grep --quiet --extended-regexp '^ALARM: working on the last Unit' -- "$log_file"; then
+          if grep --text --quiet --fixed-strings 'ERROR: libFuzzer: timeout' -- "$log_file" ||
+            grep --text --quiet --fixed-strings 'SUMMARY: libFuzzer: timeout' -- "$log_file" ||
+            grep --text --quiet --extended-regexp \
+              '^[[:space:]]*ALARM: working on the last Unit' -- "$log_file"; then
             printf 'timeout'
             return 0
           fi
-          if grep --quiet --fixed-strings 'ERROR: LeakSanitizer:' -- "$log_file" ||
-            grep --quiet --fixed-strings 'SUMMARY: LeakSanitizer:' -- "$log_file"; then
+          if grep --text --quiet --fixed-strings 'ERROR: LeakSanitizer:' -- "$log_file" ||
+            grep --text --quiet --fixed-strings 'SUMMARY: LeakSanitizer:' -- "$log_file"; then
             printf 'leak'
             return 0
           fi
@@ -152,66 +253,145 @@ let
       }
 
       harvest_crashes() {
+        local LC_ALL=C
         local crash_dir="$1" dest_dir="$2" log_file="$3"
-        local artifact base sha kind dest_name dest_path
+        local artifact base sha kind dest_name dest_path list_file count=0
+        [ -d "$crash_dir" ] && [ ! -L "$crash_dir" ] ||
+          die 1 "internal invariant: invalid crash_dir: $crash_dir"
+        [ -d "$dest_dir" ] && [ ! -L "$dest_dir" ] ||
+          die 1 "internal invariant: invalid crashes dest_dir: $dest_dir"
+        list_file="$(mktemp "$run_tmp/crashes-list.XXXXXX")"
+        find -P "$crash_dir" -maxdepth 1 -type f ! -name '.*' -print0 |
+          LC_ALL=C sort --zero-terminated > "$list_file"
         while IFS= read -r -d "" artifact; do
+          count=$((count + 1))
+          if [ "$count" -gt "$CRASH_ARTIFACTS_MAX" ]; then
+            die 1 "crash artifact count exceeds limit ($CRASH_ARTIFACTS_MAX)"
+          fi
           base="''${artifact##*/}"
-          sha="$(sha256sum -- "$artifact" | cut -d' ' -f1)"
+          sha="$(sha256_file "$artifact")"
           kind="$(classify_crash "$base" "$log_file")"
+          case "$kind" in
+            panic | asan | oom | timeout | leak | slow_unit | crash) ;;
+            *)
+              die 1 "internal invariant: unexpected crash kind: $kind"
+              ;;
+          esac
           dest_name="''${target}-''${commit}-''${kind}-''${sha}"
-          if [ "''${#dest_name}" -gt 255 ]; then
-            die 1 "crash filename exceeds 255 bytes: $dest_name"
+          if [ "''${#dest_name}" -gt "$SEGMENT_BYTES_MAX" ]; then
+            die 1 "crash filename exceeds $SEGMENT_BYTES_MAX bytes: $dest_name"
           fi
           dest_path="$dest_dir/$dest_name"
+          if [ -L "$dest_path" ] || { [ -e "$dest_path" ] && [ ! -f "$dest_path" ]; }; then
+            die 1 "destination path is not a regular file: $dest_path"
+          fi
           if [ ! -f "$dest_path" ]; then
             atomic_copy "$artifact" "$dest_path"
           fi
-        done < <(find "$crash_dir" -maxdepth 1 -type f ! -name '.*' -print0 | LC_ALL=C sort -z)
+        done < "$list_file"
+        rm --force -- "$list_file"
       }
 
       merge_corpus() {
+        local LC_ALL=C
         local work_dir="$1" dest_dir="$2"
-        local input sha dest_path
+        local input sha dest_path list_file count=0
+        [ -d "$work_dir" ] && [ ! -L "$work_dir" ] ||
+          die 1 "internal invariant: invalid work_dir: $work_dir"
+        [ -d "$dest_dir" ] && [ ! -L "$dest_dir" ] ||
+          die 1 "internal invariant: invalid corpus dest_dir: $dest_dir"
+        list_file="$(mktemp "$run_tmp/corpus-list.XXXXXX")"
+        find -P "$work_dir" -mindepth 1 \( -name '.*' -prune \) -o \( -type f -print0 \) |
+          LC_ALL=C sort --zero-terminated > "$list_file"
         while IFS= read -r -d "" input; do
-          sha="$(sha256sum -- "$input" | cut -d' ' -f1)"
+          count=$((count + 1))
+          if [ "$count" -gt "$CORPUS_FILES_MAX" ]; then
+            die 1 "discovered corpus file count exceeds limit ($CORPUS_FILES_MAX)"
+          fi
+          sha="$(sha256_file "$input")"
           dest_path="$dest_dir/$sha"
+          if [ -L "$dest_path" ] || { [ -e "$dest_path" ] && [ ! -f "$dest_path" ]; }; then
+            die 1 "destination path is not a regular file: $dest_path"
+          fi
           if [ ! -f "$dest_path" ]; then
             atomic_copy "$input" "$dest_path"
           fi
-        done < <(find "$work_dir" -type f ! -name '.*' -print0 | LC_ALL=C sort -z)
+        done < "$list_file"
+        rm --force -- "$list_file"
       }
 
       copy_mutation_outputs() {
+        local LC_ALL=C
         local out_root="$1" report_dir="$2"
-        local src_dir="" diff_file rel_path
-        if [ -f "$out_root/mutants.out/outcomes.json" ]; then
+        local src_dir="" diff_file rel_path list_file count=0
+        [ -d "$out_root" ] && [ ! -L "$out_root" ] ||
+          die 1 "internal invariant: invalid mutants out_root: $out_root"
+        [ -d "$report_dir" ] && [ ! -L "$report_dir" ] ||
+          die 1 "internal invariant: invalid report_dir: $report_dir"
+        if [ -L "$out_root/mutants.out" ]; then
+          die 1 "refusing symlink mutation output directory: $out_root/mutants.out"
+        fi
+        if [ -d "$out_root/mutants.out" ] && [ -e "$out_root/mutants.out/outcomes.json" ]; then
           src_dir="$out_root/mutants.out"
-        elif [ -f "$out_root/outcomes.json" ]; then
+        elif [ -e "$out_root/outcomes.json" ]; then
           src_dir="$out_root"
         elif [ -d "$out_root/mutants.out" ]; then
           src_dir="$out_root/mutants.out"
-        elif [ -d "$out_root" ]; then
+        else
           src_dir="$out_root"
         fi
-        if [ -z "$src_dir" ]; then
-          return 0
+
+        if [ -L "$src_dir/diff" ]; then
+          die 1 "refusing symlink mutation diff directory: $src_dir/diff"
         fi
-        if [ -f "$src_dir/outcomes.json" ]; then
-          atomic_copy "$src_dir/outcomes.json" "$report_dir/outcomes.json"
+        if [ -d "$src_dir/diff" ]; then
+          list_file="$(mktemp "$run_tmp/diff-list.XXXXXX")"
+          find -P "$src_dir/diff" -mindepth 1 \( -name '.*' -prune \) -o \( -type f -print0 \) |
+            LC_ALL=C sort --zero-terminated > "$list_file"
+          while IFS= read -r -d "" diff_file; do
+            count=$((count + 1))
+            if [ "$count" -gt "$MUTATION_DIFFS_MAX" ]; then
+              die 1 "mutation diff count exceeds limit ($MUTATION_DIFFS_MAX)"
+            fi
+            rel_path="''${diff_file#"$src_dir"/}"
+            if [ -z "$rel_path" ] || [ "$rel_path" = "$diff_file" ] ||
+              [[ "$rel_path" == /* ]] || [[ "$rel_path" == *".."* ]]; then
+              die 1 "internal invariant: unsafe diff relative path: $rel_path"
+            fi
+            atomic_copy "$diff_file" "$report_dir/$rel_path"
+          done < "$list_file"
+          rm --force -- "$list_file"
+        fi
+
+        list_file="$(mktemp "$run_tmp/top-diff-list.XXXXXX")"
+        find -P "$src_dir" -maxdepth 1 -type f ! -name '.*' -name '*.diff' -print0 |
+          LC_ALL=C sort --zero-terminated > "$list_file"
+        while IFS= read -r -d "" diff_file; do
+          count=$((count + 1))
+          if [ "$count" -gt "$MUTATION_DIFFS_MAX" ]; then
+            die 1 "mutation diff count exceeds limit ($MUTATION_DIFFS_MAX)"
+          fi
+          rel_path="''${diff_file#"$src_dir"/}"
+          if [ -z "$rel_path" ] || [ "$rel_path" = "$diff_file" ] ||
+            [[ "$rel_path" == /* ]] || [[ "$rel_path" == *".."* ]]; then
+            die 1 "internal invariant: unsafe top-level diff path: $rel_path"
+          fi
+          atomic_copy "$diff_file" "$report_dir/$rel_path"
+        done < "$list_file"
+        rm --force -- "$list_file"
+
+        if [ -L "$src_dir/missed.txt" ]; then
+          die 1 "refusing symlink mutation output: $src_dir/missed.txt"
         fi
         if [ -f "$src_dir/missed.txt" ]; then
           atomic_copy "$src_dir/missed.txt" "$report_dir/missed.txt"
         fi
-        if [ -d "$src_dir/diff" ]; then
-          while IFS= read -r -d "" diff_file; do
-            rel_path="''${diff_file#"$src_dir"/}"
-            atomic_copy "$diff_file" "$report_dir/$rel_path"
-          done < <(find "$src_dir/diff" -type f ! -name '.*' -print0 | LC_ALL=C sort -z)
+        if [ -L "$src_dir/outcomes.json" ]; then
+          die 1 "refusing symlink mutation output: $src_dir/outcomes.json"
         fi
-        while IFS= read -r -d "" diff_file; do
-          rel_path="''${diff_file#"$src_dir"/}"
-          atomic_copy "$diff_file" "$report_dir/$rel_path"
-        done < <(find "$src_dir" -maxdepth 1 -type f -name '*.diff' -print0 | LC_ALL=C sort -z)
+        if [ -f "$src_dir/outcomes.json" ]; then
+          atomic_copy "$src_dir/outcomes.json" "$report_dir/outcomes.json"
+        fi
       }
 
       if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then
@@ -219,6 +399,12 @@ let
       fi
       if [ "$#" -eq 0 ]; then
         die 64 "missing target command"
+      fi
+      if [ -z "$1" ]; then
+        die 64 "target command must not be empty"
+      fi
+      if [[ "$1" == -* ]]; then
+        die 64 "target command must not start with '-': $1"
       fi
 
       run_id="''${GARIMPO_RUN_ID:-}"
@@ -237,32 +423,29 @@ let
       fi
       validate_segment "GARIMPO_COMMIT_SHA" "$commit_raw"
 
-      normalize_abs_dir "GARIMPO_DATA_DIR" "''${GARIMPO_DATA_DIR:-/data}"
-      data_dir="$normalized_dir"
-      normalize_abs_dir "TMPDIR" "''${TMPDIR:-/tmp}"
-      tmp_root="$normalized_dir"
+      data_dir="$(normalize_abs_dir "GARIMPO_DATA_DIR" "''${GARIMPO_DATA_DIR-/data}")"
+      tmp_root="$(normalize_abs_dir "TMPDIR" "''${TMPDIR-/tmp}")"
+      reject_overlapping_dirs "GARIMPO_DATA_DIR" "$data_dir" "TMPDIR" "$tmp_root"
       seed_corpus=""
       if [ -n "$seed_corpus_raw" ]; then
-        normalize_abs_dir "GARIMPO_SEED_CORPUS_DIR" "$seed_corpus_raw"
-        seed_corpus="$normalized_dir"
+        seed_corpus="$(normalize_abs_dir "GARIMPO_SEED_CORPUS_DIR" "$seed_corpus_raw")"
       fi
 
+      commit=""
       case "$kind" in
         fuzz)
           if [ -z "$budget" ]; then
             die 64 "GARIMPO_TIME_BUDGET_SECONDS is required for fuzz runs"
           fi
           validate_positive_int "GARIMPO_TIME_BUDGET_SECONDS" "$budget"
-          if [[ ! "$commit_raw" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
-            die 64 "GARIMPO_COMMIT_SHA must be 7-40 hex characters for fuzz runs: $commit_raw"
-          fi
-          commit="''${commit_raw,,}"
+          commit="$(validate_fuzz_commit "$target" "$commit_raw")"
+          reject_fuzzer_override "''${@:2}"
           ;;
         mutation)
           if [ -n "$budget" ]; then
             validate_positive_int "GARIMPO_TIME_BUDGET_SECONDS" "$budget"
           fi
-          if [ "$1" = "cargo" ] && [ "$#" -ge 2 ] && [ "$2" = "mutants" ]; then
+          if is_cargo_mutants_cmd "$@"; then
             reject_output_override "''${@:3}"
           else
             reject_output_override "''${@:2}"
@@ -275,20 +458,29 @@ let
 
       child_pid=""
       tee_pid=""
+      diag_pid=""
       termination_signal=""
       signal_count=0
+      signal_forwarded=0
       child_exit=0
       cleanup_paths=()
 
       cleanup() {
+        if [ -n "$child_pid" ]; then
+          kill -TERM "$child_pid" 2>/dev/null || true
+        fi
         if [ -n "$tee_pid" ]; then
-          while kill -0 "$tee_pid" 2>/dev/null; do
-            wait "$tee_pid" 2>/dev/null || true
-          done
+          kill -KILL "$tee_pid" 2>/dev/null || true
+          wait "$tee_pid" 2>/dev/null || true
           tee_pid=""
         fi
+        if [ -n "$diag_pid" ]; then
+          kill -KILL "$diag_pid" 2>/dev/null || true
+          wait "$diag_pid" 2>/dev/null || true
+          diag_pid=""
+        fi
         if [ "''${#cleanup_paths[@]}" -gt 0 ]; then
-          rm -rf -- "''${cleanup_paths[@]}"
+          rm --recursive --force -- "''${cleanup_paths[@]}"
         fi
       }
 
@@ -297,13 +489,17 @@ let
         termination_signal="$sig"
         signal_count=$((signal_count + 1))
         if [ -n "$child_pid" ]; then
+          signal_forwarded=1
           kill "-$sig" "$child_pid" 2>/dev/null || true
         fi
       }
 
       wait_for_child() {
-        local pid="$1" status=0 before_count
-        while true; do
+        local LC_ALL=C
+        local pid="$1" status=0 before_count attempt=0
+        [[ "$pid" =~ ^[1-9][0-9]*$ ]] || die 1 "internal invariant: invalid child pid: $pid"
+        while [ "$attempt" -lt "$WAIT_INTERRUPTS_MAX" ]; do
+          attempt=$((attempt + 1))
           before_count="$signal_count"
           set +o errexit
           wait "$pid"
@@ -313,11 +509,26 @@ let
             child_exit="$status"
             return 0
           fi
-          if ! kill -0 "$pid" 2>/dev/null; then
-            child_exit="$status"
+        done
+        die 1 "exceeded maximum signal interrupts ($WAIT_INTERRUPTS_MAX) waiting for child $pid"
+      }
+
+      wait_for_helper() {
+        local LC_ALL=C
+        local pid="$1" before_count attempt=0
+        [[ "$pid" =~ ^[1-9][0-9]*$ ]] || die 1 "internal invariant: invalid helper pid: $pid"
+        while [ "$attempt" -lt "$WAIT_INTERRUPTS_MAX" ]; do
+          attempt=$((attempt + 1))
+          before_count="$signal_count"
+          set +o errexit
+          wait "$pid" 2>/dev/null
+          set -o errexit
+          if [ "$signal_count" -eq "$before_count" ]; then
             return 0
           fi
         done
+        kill -KILL "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
       }
 
       trap cleanup EXIT
@@ -329,21 +540,22 @@ let
         shift
         corpus_dir="$data_dir/projects/$project/corpus/$target"
         crashes_dir="$data_dir/projects/$project/crashes/$run_id"
-        mkdir -p -- "$corpus_dir" "$crashes_dir"
+        mkdir --parents -- "$corpus_dir" "$crashes_dir"
 
-        run_tmp="$(mktemp -d "$tmp_root/garimpo-run.XXXXXX")"
-        work_corpus="$(mktemp -d "$tmp_root/garimpo-corpus.XXXXXX")"
-        crash_tmp="$tmp_root/crashes"
-        rm -rf -- "$crash_tmp"
-        mkdir -p -- "$crash_tmp"
-        cleanup_paths=("$run_tmp" "$work_corpus" "$crash_tmp")
+        run_tmp="$(mktemp --directory "$tmp_root/garimpo-run.XXXXXX")"
+        cleanup_paths=("$run_tmp")
+        work_corpus="$run_tmp/corpus"
+        crash_tmp="$run_tmp/crashes"
+        mkdir --parents -- "$work_corpus" "$crash_tmp"
 
         log_fifo="$run_tmp/fuzzer.fifo"
+        diag_fifo="$run_tmp/diag.fifo"
         log_file="$run_tmp/fuzzer.log"
-        mkfifo "$log_fifo"
+        mkfifo "$log_fifo" "$diag_fifo"
 
         fuzzer_args=("$work_corpus" "$corpus_dir")
-        if [ -n "$seed_corpus" ] && [ -d "$seed_corpus" ]; then
+        if [ -n "$seed_corpus" ] && [ -d "$seed_corpus" ] &&
+          [ "$seed_corpus" != "$corpus_dir" ]; then
           fuzzer_args+=("$seed_corpus")
         fi
         fuzzer_args+=(
@@ -359,22 +571,32 @@ let
           exit 143
         fi
 
-        tee "$log_file" < "$log_fifo" &
+        (
+          trap "" TERM INT
+          exec tail --bytes="$LOG_TAIL_BYTES_MAX" < "$diag_fifo" > "$log_file"
+        ) &
+        diag_pid=$!
+
+        (
+          trap "" TERM INT
+          exec tee -- "$diag_fifo" < "$log_fifo"
+        ) &
         tee_pid=$!
 
         "$binary" "''${fuzzer_args[@]}" > "$log_fifo" 2>&1 &
         child_pid=$!
-        if [ -n "$termination_signal" ]; then
+        if [ -n "$termination_signal" ] && [ "$signal_forwarded" -eq 0 ]; then
+          signal_forwarded=1
           kill "-$termination_signal" "$child_pid" 2>/dev/null || true
         fi
 
         wait_for_child "$child_pid"
         child_pid=""
 
-        while kill -0 "$tee_pid" 2>/dev/null; do
-          wait "$tee_pid" 2>/dev/null || true
-        done
+        wait_for_helper "$tee_pid"
         tee_pid=""
+        wait_for_helper "$diag_pid"
+        diag_pid=""
 
         harvest_crashes "$crash_tmp" "$crashes_dir" "$log_file"
         merge_corpus "$work_corpus" "$corpus_dir"
@@ -383,16 +605,17 @@ let
       fi
 
       report_dir="$data_dir/projects/$project/reports/$run_id"
-      mkdir -p -- "$report_dir"
+      mkdir --parents -- "$report_dir"
 
-      mutants_out="$tmp_root/mutants-out"
-      rm -rf -- "$mutants_out"
-      mkdir -p -- "$mutants_out"
-      cleanup_paths=("$mutants_out")
+      run_tmp="$(mktemp --directory "$tmp_root/garimpo-run.XXXXXX")"
+      cleanup_paths=("$run_tmp")
+      mutants_out="$run_tmp/mutants-out"
+      mkdir --parents -- "$mutants_out"
 
-      if [ "$1" = "cargo" ] && [ "$#" -ge 2 ] && [ "$2" = "mutants" ]; then
+      if is_cargo_mutants_cmd "$@"; then
+        cargo_bin="$1"
         shift 2
-        mutation_cmd=(cargo mutants --output "$mutants_out" "$@")
+        mutation_cmd=("$cargo_bin" mutants --output "$mutants_out" "$@")
       else
         mutation_bin="$1"
         shift
@@ -408,7 +631,8 @@ let
 
       "''${mutation_cmd[@]}" &
       child_pid=$!
-      if [ -n "$termination_signal" ]; then
+      if [ -n "$termination_signal" ] && [ "$signal_forwarded" -eq 0 ]; then
+        signal_forwarded=1
         kill "-$termination_signal" "$child_pid" 2>/dev/null || true
       fi
 
@@ -463,6 +687,7 @@ let
       crashes)
         printf 'pre-crash-seed' > "$work_corpus/before_crash"
         printf 'crash-payload-generic' > "''${artifact_prefix}crash-deadbeef"
+        printf 'crash-backslash-payload' > "''${artifact_prefix}crash\\weird"
         printf 'oom-payload' > "''${artifact_prefix}oom-1111"
         printf 'timeout-payload' > "''${artifact_prefix}timeout-2222"
         printf 'leak-payload' > "''${artifact_prefix}leak-3333"
@@ -472,7 +697,13 @@ let
         ;;
       panic)
         printf 'panic-payload' > "''${artifact_prefix}crash-aaaa"
-        printf "thread 'main' panicked at src/lib.rs:12:5: boom\n" >&2
+        printf "junk\x00binary\nthread 'main' panicked at src/lib.rs:12:5: boom\n" >&2
+        exit 77
+        ;;
+      noisy_panic)
+        printf 'noisy-panic-payload' > "''${artifact_prefix}crash-cccc"
+        head --bytes=1500000 /dev/zero | tr '\0' 'x'
+        printf "\nthread 'main' panicked at src/lib.rs:99:1: after-noise\n" >&2
         exit 77
         ;;
       asan)
@@ -487,7 +718,9 @@ let
         }
         trap on_term TERM
         : > "$MOCK_READY_FILE"
-        while [ "$stop_requested" -eq 0 ]; do
+        step=0
+        while [ "$stop_requested" -eq 0 ] && [ "$step" -lt 400 ]; do
+          step=$((step + 1))
           sleep 0.05
         done
         printf 'flushed-on-term' > "$work_corpus/flushed"
@@ -525,7 +758,7 @@ let
 
     case "''${MOCK_MODE:-nested}" in
       nested)
-        mkdir -p "$out_dir/mutants.out/diff"
+        mkdir --parents "$out_dir/mutants.out/diff"
         printf '{"outcomes":[{"scenario":"Baseline","summary":"Success"}]}\n' \
           > "$out_dir/mutants.out/outcomes.json"
         printf -- '--- a/src/lib.rs\n+++ b/src/lib.rs\n' \
@@ -534,9 +767,15 @@ let
         exit 2
         ;;
       flat)
-        mkdir -p "$out_dir/diff"
+        mkdir --parents "$out_dir/diff"
         printf '{"outcomes":[]}\n' > "$out_dir/outcomes.json"
         printf -- '--- flat\n' > "$out_dir/diff/0002.diff"
+        printf -- '--- hidden\n' > "$out_dir/.hidden.diff"
+        exit 0
+        ;;
+      symlink)
+        mkdir --parents "$out_dir/mutants.out"
+        ln -s "$MOCK_SYMLINK_TARGET" "$out_dir/mutants.out/outcomes.json"
         exit 0
         ;;
       sigterm)
@@ -546,10 +785,12 @@ let
         }
         trap on_term TERM
         : > "$MOCK_READY_FILE"
-        while [ "$stop_requested" -eq 0 ]; do
+        step=0
+        while [ "$stop_requested" -eq 0 ] && [ "$step" -lt 400 ]; do
+          step=$((step + 1))
           sleep 0.05
         done
-        mkdir -p "$out_dir/mutants.out"
+        mkdir --parents "$out_dir/mutants.out"
         printf '{"outcomes":[{"scenario":"Baseline","summary":"Success"}]}\n' \
           > "$out_dir/mutants.out/outcomes.json"
         : > "$MOCK_TERM_FILE"
@@ -608,12 +849,12 @@ let
 
         test_fuzz_normal_and_corpus_merge() {
           local root data tmp seed args_log status=0
-          root="$(mktemp -d "$NIX_BUILD_TOP/fuzz-normal.XXXXXX")"
+          root="$(mktemp --directory "$NIX_BUILD_TOP/fuzz-normal.XXXXXX")"
           data="$root/data"
           tmp="$root/tmp"
           seed="$root/seed"
           args_log="$root/args.log"
-          mkdir -p "$data" "$tmp" "$seed"
+          mkdir --parents "$data" "$tmp" "$seed"
           printf 'seed-0' > "$seed/init"
 
           TMPDIR="$tmp" \
@@ -631,8 +872,8 @@ let
 
           assert_eq "$status" "0" "fuzz normal exit code"
           grep --quiet --fixed-strings "budget=45" "$args_log" || fail "missing max_total_time"
-          grep --quiet --fixed-strings "prefix=$tmp/crashes/" "$args_log" ||
-            fail "missing artifact_prefix"
+          grep --quiet --extended-regexp "^prefix=$tmp/garimpo-run\.[^/]+/crashes/$" "$args_log" ||
+            fail "missing isolated artifact_prefix"
           grep --quiet --fixed-strings \
             "persistent=$data/projects/elo/corpus/machines" "$args_log" ||
             fail "missing persistent corpus arg"
@@ -642,10 +883,11 @@ let
           [ -d "$data/projects/elo/crashes/run-001" ] || fail "crashes dir not created"
           assert_eq "$(find "$data/projects/elo/crashes/run-001" -mindepth 1 | wc -l)" "0" \
             "crashes dir should be empty"
+          assert_eq "$(find "$tmp" -mindepth 1 | wc -l)" "0" "tmp dir not cleaned up"
 
           local sha_a sha_b
-          sha_a="$(printf 'corpus-alpha' | sha256sum | cut -d' ' -f1)"
-          sha_b="$(printf 'corpus-beta' | sha256sum | cut -d' ' -f1)"
+          sha_a="$(printf 'corpus-alpha' | sha256sum | cut --delimiter=' ' --fields=1)"
+          sha_b="$(printf 'corpus-beta' | sha256sum | cut --delimiter=' ' --fields=1)"
           [ -f "$data/projects/elo/corpus/machines/$sha_a" ] || fail "missing merged corpus-alpha"
           [ -f "$data/projects/elo/corpus/machines/$sha_b" ] || fail "missing merged corpus-beta"
           assert_eq "$(cat "$data/projects/elo/corpus/machines/$sha_a")" "corpus-alpha" \
@@ -656,10 +898,10 @@ let
 
         test_fuzz_crashes_hashing_and_classification() {
           local root data tmp status=0
-          root="$(mktemp -d "$NIX_BUILD_TOP/fuzz-crashes.XXXXXX")"
+          root="$(mktemp --directory "$NIX_BUILD_TOP/fuzz-crashes.XXXXXX")"
           data="$root/data"
           tmp="$root/tmp"
-          mkdir -p "$data" "$tmp"
+          mkdir --parents "$data" "$tmp"
 
           TMPDIR="$tmp" \
           GARIMPO_RUN_ID="run-crash-1" \
@@ -675,15 +917,18 @@ let
           assert_eq "$status" "77" "fuzz crash exit code"
 
           local cdir="$data/projects/elo/crashes/run-crash-1"
-          local s_crash s_oom s_to s_leak s_slow s_seed
-          s_crash="$(printf 'crash-payload-generic' | sha256sum | cut -d' ' -f1)"
-          s_oom="$(printf 'oom-payload' | sha256sum | cut -d' ' -f1)"
-          s_to="$(printf 'timeout-payload' | sha256sum | cut -d' ' -f1)"
-          s_leak="$(printf 'leak-payload' | sha256sum | cut -d' ' -f1)"
-          s_slow="$(printf 'slow-payload' | sha256sum | cut -d' ' -f1)"
-          s_seed="$(printf 'pre-crash-seed' | sha256sum | cut -d' ' -f1)"
+          local s_crash s_bs s_oom s_to s_leak s_slow s_seed
+          s_crash="$(printf 'crash-payload-generic' | sha256sum | cut --delimiter=' ' --fields=1)"
+          s_bs="$(printf 'crash-backslash-payload' | sha256sum | cut --delimiter=' ' --fields=1)"
+          s_oom="$(printf 'oom-payload' | sha256sum | cut --delimiter=' ' --fields=1)"
+          s_to="$(printf 'timeout-payload' | sha256sum | cut --delimiter=' ' --fields=1)"
+          s_leak="$(printf 'leak-payload' | sha256sum | cut --delimiter=' ' --fields=1)"
+          s_slow="$(printf 'slow-payload' | sha256sum | cut --delimiter=' ' --fields=1)"
+          s_seed="$(printf 'pre-crash-seed' | sha256sum | cut --delimiter=' ' --fields=1)"
 
           [ -f "$cdir/compact_size-deadbeef1234-crash-$s_crash" ] || fail "missing crash artifact"
+          [ -f "$cdir/compact_size-deadbeef1234-crash-$s_bs" ] ||
+            fail "missing backslash-named crash artifact"
           [ -f "$cdir/compact_size-deadbeef1234-oom-$s_oom" ] || fail "missing oom artifact"
           [ -f "$cdir/compact_size-deadbeef1234-timeout-$s_to" ] || fail "missing timeout artifact"
           [ -f "$cdir/compact_size-deadbeef1234-leak-$s_leak" ] || fail "missing leak artifact"
@@ -709,9 +954,27 @@ let
 
           assert_eq "$status" "77" "fuzz panic exit code"
           local s_panic
-          s_panic="$(printf 'panic-payload' | sha256sum | cut -d' ' -f1)"
+          s_panic="$(printf 'panic-payload' | sha256sum | cut --delimiter=' ' --fields=1)"
           [ -f "$data/projects/elo/crashes/run-panic-1/frame-0123456789abcdef-panic-$s_panic" ] ||
             fail "missing panic-classified crash artifact"
+
+          status=0
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="run-noisy-1" \
+          GARIMPO_PROJECT="elo" \
+          GARIMPO_TARGET="frame" \
+          GARIMPO_KIND="fuzz" \
+          GARIMPO_COMMIT_SHA="0123456789abcdef" \
+          GARIMPO_DATA_DIR="$data" \
+          GARIMPO_TIME_BUDGET_SECONDS="30" \
+          MOCK_MODE="noisy_panic" \
+            garimpo-job-run ${mockFuzz} > /dev/null || status=$?
+
+          assert_eq "$status" "77" "fuzz noisy panic exit code"
+          local s_noisy
+          s_noisy="$(printf 'noisy-panic-payload' | sha256sum | cut --delimiter=' ' --fields=1)"
+          [ -f "$data/projects/elo/crashes/run-noisy-1/frame-0123456789abcdef-panic-$s_noisy" ] ||
+            fail "missing noisy panic crash artifact"
 
           status=0
           TMPDIR="$tmp" \
@@ -727,19 +990,19 @@ let
 
           assert_eq "$status" "1" "fuzz asan exit code"
           local s_asan
-          s_asan="$(printf 'asan-payload' | sha256sum | cut -d' ' -f1)"
+          s_asan="$(printf 'asan-payload' | sha256sum | cut --delimiter=' ' --fields=1)"
           [ -f "$data/projects/elo/crashes/run-asan-1/block-abcdef0-asan-$s_asan" ] ||
             fail "missing asan-classified crash artifact"
         }
 
         test_fuzz_sigterm_forwarding() {
           local root data tmp ready term_seen pid status=0
-          root="$(mktemp -d "$NIX_BUILD_TOP/fuzz-sigterm.XXXXXX")"
+          root="$(mktemp --directory "$NIX_BUILD_TOP/fuzz-sigterm.XXXXXX")"
           data="$root/data"
           tmp="$root/tmp"
           ready="$root/ready"
           term_seen="$root/term-seen"
-          mkdir -p "$data" "$tmp"
+          mkdir --parents "$data" "$tmp"
 
           TMPDIR="$tmp" \
           GARIMPO_RUN_ID="run-term-1" \
@@ -762,20 +1025,22 @@ let
           assert_eq "$status" "0" "fuzz sigterm clean flush exit code"
           [ -f "$term_seen" ] || fail "child did not receive SIGTERM"
           local s_flushed
-          s_flushed="$(printf 'flushed-on-term' | sha256sum | cut -d' ' -f1)"
+          s_flushed="$(printf 'flushed-on-term' | sha256sum | cut --delimiter=' ' --fields=1)"
           [ -f "$data/projects/elo/corpus/utxo/$s_flushed" ] ||
             fail "corpus flushed during SIGTERM was not merged"
         }
 
         test_mutation_outputs_and_cargo_subcommand() {
-          local root data tmp args_log bin_dir status=0
-          root="$(mktemp -d "$NIX_BUILD_TOP/mutants-normal.XXXXXX")"
+          local root data tmp args_log bin_dir secret status=0
+          root="$(mktemp --directory "$NIX_BUILD_TOP/mutants-normal.XXXXXX")"
           data="$root/data"
           tmp="$root/tmp"
           args_log="$root/args.log"
           bin_dir="$root/bin"
-          mkdir -p "$data" "$tmp" "$bin_dir"
+          secret="$root/secret.txt"
+          mkdir --parents "$data" "$tmp" "$bin_dir"
           ln -s ${mockCargo} "$bin_dir/cargo"
+          printf 'top-secret\n' > "$secret"
 
           PATH="$bin_dir:$PATH" \
           TMPDIR="$tmp" \
@@ -790,8 +1055,8 @@ let
             garimpo-job-run cargo mutants --package elo -- --nocapture || status=$?
 
           assert_eq "$status" "2" "mutation missed-mutants exit code"
-          grep --quiet --fixed-strings "out=$tmp/mutants-out" "$args_log" ||
-            fail "missing --output arg"
+          grep --quiet --extended-regexp "^out=$tmp/garimpo-run\.[^/]+/mutants-out$" "$args_log" ||
+            fail "missing isolated --output arg"
           grep --quiet --fixed-strings "args= --package elo -- --nocapture" "$args_log" ||
             fail "extra mutation args not preserved"
           [ -f "$data/projects/elo/reports/mut-001/outcomes.json" ] ||
@@ -817,16 +1082,49 @@ let
             fail "missing flat outcomes.json"
           [ -f "$data/projects/elo/reports/mut-002/diff/0002.diff" ] ||
             fail "missing flat diff"
+          [ ! -e "$data/projects/elo/reports/mut-002/.hidden.diff" ] ||
+            fail "hidden diff file should not be copied"
+
+          status=0
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="mut-003" \
+          GARIMPO_PROJECT="elo" \
+          GARIMPO_TARGET="elo-mutants" \
+          GARIMPO_KIND="mutation" \
+          GARIMPO_COMMIT_SHA="a1b2c3d" \
+          GARIMPO_DATA_DIR="$data" \
+          MOCK_MODE="nested" \
+            garimpo-job-run "$bin_dir/cargo" mutants --package elo || status=$?
+
+          assert_eq "$status" "2" "absolute cargo path mutation exit code"
+          [ -f "$data/projects/elo/reports/mut-003/outcomes.json" ] ||
+            fail "missing outcomes.json for absolute cargo path"
+
+          status=0
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="mut-symlink" \
+          GARIMPO_PROJECT="elo" \
+          GARIMPO_TARGET="elo-mutants" \
+          GARIMPO_KIND="mutation" \
+          GARIMPO_COMMIT_SHA="a1b2c3d" \
+          GARIMPO_DATA_DIR="$data" \
+          MOCK_MODE="symlink" \
+          MOCK_SYMLINK_TARGET="$secret" \
+            garimpo-job-run ${mockMutants} > /dev/null 2>&1 || status=$?
+
+          assert_eq "$status" "1" "symlink outcomes.json should fail with exit 1"
+          [ ! -e "$data/projects/elo/reports/mut-symlink/outcomes.json" ] ||
+            fail "symlink outcomes.json should not be copied"
         }
 
         test_mutation_sigterm_forwarding() {
           local root data tmp ready term_seen pid status=0
-          root="$(mktemp -d "$NIX_BUILD_TOP/mutants-sigterm.XXXXXX")"
+          root="$(mktemp --directory "$NIX_BUILD_TOP/mutants-sigterm.XXXXXX")"
           data="$root/data"
           tmp="$root/tmp"
           ready="$root/ready"
           term_seen="$root/term-seen"
-          mkdir -p "$data" "$tmp"
+          mkdir --parents "$data" "$tmp"
 
           TMPDIR="$tmp" \
           GARIMPO_RUN_ID="mut-term-1" \
@@ -852,11 +1150,12 @@ let
         }
 
         test_invalid_inputs_never_touch_data() {
-          local root data tmp
-          root="$(mktemp -d "$NIX_BUILD_TOP/invalid.XXXXXX")"
+          local root data tmp long_target
+          root="$(mktemp --directory "$NIX_BUILD_TOP/invalid.XXXXXX")"
           data="$root/data"
           tmp="$root/tmp"
-          mkdir -p "$data" "$tmp"
+          mkdir --parents "$data" "$tmp"
+          long_target="$(printf 'a%.0s' {1..180})"
 
           expect_rejected() {
             local label="$1" status=0
@@ -888,6 +1187,8 @@ let
             garimpo-job-run ${mockFuzz}
           expect_rejected "trailing-dash-target" "''${base[@]}" "GARIMPO_TARGET=bad-" \
             garimpo-job-run ${mockFuzz}
+          expect_rejected "overlong-crash-name" "''${base[@]}" "GARIMPO_TARGET=$long_target" \
+            garimpo-job-run ${mockFuzz}
           expect_rejected "leading-dash-run-id" "''${base[@]}" "GARIMPO_RUN_ID=-bad" \
             garimpo-job-run ${mockFuzz}
           expect_rejected "non-hex-commit" "''${base[@]}" "GARIMPO_COMMIT_SHA=not-hex" \
@@ -896,11 +1197,23 @@ let
             garimpo-job-run ${mockFuzz}
           expect_rejected "relative-data-dir" "''${base[@]}" "GARIMPO_DATA_DIR=rel/data" \
             garimpo-job-run ${mockFuzz}
+          expect_rejected "empty-data-dir" "''${base[@]}" "GARIMPO_DATA_DIR=" \
+            garimpo-job-run ${mockFuzz}
+          expect_rejected "empty-tmpdir" "''${base[@]}" "TMPDIR=" \
+            garimpo-job-run ${mockFuzz}
+          expect_rejected "overlapping-data-tmp" "''${base[@]}" "GARIMPO_DATA_DIR=$tmp/sub" \
+            garimpo-job-run ${mockFuzz}
           expect_rejected "bad-kind" "''${base[@]}" "GARIMPO_KIND=unknown" \
             garimpo-job-run ${mockFuzz}
           expect_rejected "zero-budget" "''${base[@]}" "GARIMPO_TIME_BUDGET_SECONDS=0" \
             garimpo-job-run ${mockFuzz}
           expect_rejected "missing-cmd" "''${base[@]}" garimpo-job-run
+          expect_rejected "empty-cmd" "''${base[@]}" garimpo-job-run ""
+          expect_rejected "flag-as-cmd" "''${base[@]}" garimpo-job-run -max_len=1024
+          expect_rejected "fuzz-budget-override" "''${base[@]}" \
+            garimpo-job-run ${mockFuzz} -max_total_time=0
+          expect_rejected "fuzz-prefix-override" "''${base[@]}" \
+            garimpo-job-run ${mockFuzz} -artifact_prefix=/tmp/evil/
           expect_rejected "output-override" "''${base[@]}" "GARIMPO_KIND=mutation" \
             garimpo-job-run ${mockMutants} --output /tmp/other
         }

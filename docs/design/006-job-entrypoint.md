@@ -34,14 +34,15 @@ segment **before** touching `/data` or spawning the target executable.
 | `GARIMPO_PROJECT` | Yes | - | Path segment for `project.slug` (no `..`, `/`, or whitespace). |
 | `GARIMPO_TARGET` | Yes | - | Path segment; must not end with `-` (unambiguous crash names). |
 | `GARIMPO_KIND` | Yes | - | `fuzz` or `mutation`. |
-| `GARIMPO_COMMIT_SHA` | Yes\* | `GARIMPO_COMMIT_REF` | Segment; 7..=40 hex chars in `fuzz`. |
-| `GARIMPO_DATA_DIR` | No | `/data` | Normalized absolute path, not `/`, no `..`/`.`/whitespace. |
+| `GARIMPO_COMMIT_SHA` | Yes\* | `GARIMPO_COMMIT_REF` | Segment; 7..=40 hex in `fuzz`, <=255 B. |
+| `GARIMPO_DATA_DIR` | No | `/data` | Abs path (`<=4096` B), not `/`, disjoint from `TMPDIR`. |
 | `GARIMPO_TIME_BUDGET_SECONDS` | Fuzz only | - | Positive integer (`^[1-9][0-9]*$`, <= 9 digits). |
 | `GARIMPO_SEED_CORPUS_DIR` | No | - | Optional baked-in seed corpus dir; normalized abs path. |
-| `TMPDIR` | No | `/tmp` | Writable ephemeral directory; normalized absolute path. |
+| `TMPDIR` | No | `/tmp` | Writable ephemeral abs path, disjoint from data dir. |
 
 \*If `GARIMPO_COMMIT_SHA` is unset or empty, `garimpo-job-run` falls back to `GARIMPO_COMMIT_REF`
-(emitted by `runner`) and applies the same validation rules.
+(emitted by `runner`) and applies the same validation rules. Explicitly empty `GARIMPO_DATA_DIR=""`
+or `TMPDIR=""` is rejected rather than falling back to defaults.
 
 Any validation failure prints a diagnostic to `stderr` and exits with code `64` without creating
 any directory or file under `$GARIMPO_DATA_DIR`.
@@ -54,26 +55,30 @@ garimpo-job-run [--] <target-command> [target-args...]
 
 ### Fuzz Mode (`GARIMPO_KIND=fuzz`)
 
-1. Creates persistent `/data/projects/<project>/corpus/<target>` and
-   `/data/projects/<project>/crashes/<run_id>`, plus ephemeral working corpus
-   (`$TMPDIR/garimpo-corpus.XXXXXX`) and crash staging (`$TMPDIR/crashes/`) directories.
-2. Executes the libFuzzer binary as:
+1. Rejects any caller-supplied `-max_total_time` or `-artifact_prefix` flag so the wrapper-managed
+   budget and crash staging directory cannot be overridden, and checks pre-I/O that
+   `<target>-<commit>-slow_unit-<64-hex>` fits within 255 bytes.
+2. Creates persistent `/data/projects/<project>/corpus/<target>` and
+   `/data/projects/<project>/crashes/<run_id>`, plus an isolated per-run scratch directory
+   (`$TMPDIR/garimpo-run.XXXXXX`) holding working corpus (`corpus/`) and crash staging (`crashes/`).
+3. Executes the libFuzzer binary as:
 
    ```text
    <binary> <work-corpus> <persistent-corpus> [<seed-corpus>] \
      -max_total_time=<GARIMPO_TIME_BUDGET_SECONDS> \
-     -artifact_prefix=$TMPDIR/crashes/ \
+     -artifact_prefix=$TMPDIR/garimpo-run.XXXXXX/crashes/ \
      [extra-args...]
    ```
 
-   LibFuzzer reads seeds from `<persistent-corpus>` (and optional `<seed-corpus>` if present) while
-   writing newly discovered inputs only to `<work-corpus>` in ephemeral `/tmp`. Output streams live
-   to container logs while being mirrored through a FIFO into a temporary log file so crash
-   classification inspects the exact run output without hiding the child PID behind a pipeline.
-3. After the fuzzer exits (normally, on crash, or after `SIGTERM`):
-   - Every discovered artifact in `$TMPDIR/crashes/` is hashed with `sha256sum`, classified into a
-     `CrashKind` compatible with `artifacts::libfuzzer::CrashArtifactName`, and copied atomically
-     (same-filesystem temp file + `mv -f`) into:
+   LibFuzzer reads seeds from `<persistent-corpus>` (and optional `<seed-corpus>` if present and
+   distinct) while writing newly discovered inputs only to `<work-corpus>` in ephemeral `/tmp`.
+   Output streams live to container logs while `tee` mirrors a bounded 1 MiB tail (`tail --bytes`)
+   into a temporary log file so crash classification inspects the exact run tail without risking
+   `/tmp` `emptyDir` exhaustion or hiding the child PID behind a pipeline.
+4. After the fuzzer exits (normally, on crash, or after `SIGTERM`):
+   - Every discovered regular file in `<run-tmp>/crashes/` is hashed via stdin (`sha256sum < file`),
+     classified into a `CrashKind` compatible with `artifacts::libfuzzer::CrashArtifactName`, and
+     copied atomically (same-filesystem temp file + `mv --force --no-target-directory`) into:
 
      ```text
      /data/projects/<project>/crashes/<run_id>/<target>-<commit>-<kind>-<sha256>
@@ -81,10 +86,10 @@ garimpo-job-run [--] <target-command> [target-args...]
 
    - Classification checks libFuzzer filename prefixes first (`oom-*` -> `oom`,
      `timeout-*` -> `timeout`, `leak-*` -> `leak`, `slow-unit-*` -> `slow_unit`), then falls back
-     to the captured log (`panicked at ` -> `panic`, AddressSanitizer / UBSan -> `asan`,
+     to the captured log tail (`panicked at ` -> `panic`, AddressSanitizer / UBSan -> `asan`,
      libFuzzer OOM -> `oom`, libFuzzer timeout / `ALARM:` -> `timeout`, LeakSanitizer -> `leak`,
      otherwise `crash`), matching `artifacts::libfuzzer::parse_log`.
-   - Every newly discovered file in `<work-corpus>` is hashed with `sha256sum` and atomically
+   - Every newly discovered regular file in `<work-corpus>` is hashed via stdin and atomically
      copied into `/data/projects/<project>/corpus/<target>/<sha256>` if not already present,
      avoiding partial writes or name collisions across runs.
 
@@ -92,15 +97,16 @@ garimpo-job-run [--] <target-command> [target-args...]
 
 1. Rejects any caller-supplied `-o` / `--output` flag (before `--`) so report routing cannot be
    redirected away from the wrapper.
-2. Creates `/data/projects/<project>/reports/<run_id>` and ephemeral `$TMPDIR/mutants-out`.
-3. Runs the configured mutation command with `--output "$TMPDIR/mutants-out"` inserted right after
-   `cargo mutants` (when invoked as `cargo mutants ...`) or right after the executable name (when
-   invoked as `cargo-mutants ...`), so any `-- <cargo-test-args>` remain intact.
-4. After the child exits (normally, with surviving mutants, or after `SIGTERM`), locates
-   `outcomes.json` under `$TMPDIR/mutants-out/mutants.out/` (standard `cargo-mutants` layout) or
-   `$TMPDIR/mutants-out/`, and atomically copies `outcomes.json`, `missed.txt` (if present), and
-   missed diffs (`diff/*` and any top-level `*.diff`) into
-   `/data/projects/<project>/reports/<run_id>/`.
+2. Creates `/data/projects/<project>/reports/<run_id>` and an isolated per-run scratch directory
+   (`$TMPDIR/garimpo-run.XXXXXX/mutants-out`).
+3. Runs the configured mutation command with `--output <mutants-out>` inserted right after
+   `cargo mutants` (for `cargo` or `*/cargo` followed by `mutants`) or right after the executable
+   name (when invoked as `cargo-mutants ...`), so any `-- <cargo-test-args>` remain intact.
+4. After the child exits (normally, with surviving mutants, or after `SIGTERM`), rejects any
+   symlinked output files/directories, locates `outcomes.json` under `<mutants-out>/mutants.out/`
+   (standard `cargo-mutants` layout) or `<mutants-out>/`, and atomically copies missed diffs
+   (`diff/*` and non-hidden top-level `*.diff`), `missed.txt` (if present), and finally
+   `outcomes.json` last into `/data/projects/<project>/reports/<run_id>/`.
 
 ## 4. Graceful Stop Protocol
 
@@ -120,7 +126,7 @@ operator preempts a run, Kubernetes delivers `SIGTERM` to PID 1 (`garimpo-job-ru
 | Exit code | Meaning |
 | --- | --- |
 | `0` | Target completed cleanly and all outputs were persisted to `$GARIMPO_DATA_DIR`. |
-| `64` | Invalid env var, bad path segment, missing cmd, or `--output` conflict (pre-I/O). |
+| `64` | Invalid env var, path/overlap, missing cmd, or flag override (pre-I/O). |
 | `1` | Wrapper-side persistence failure (for example, failed atomic copy into `/data`). |
 | `70`, `71`, `77` | Propagated libFuzzer status (timeout, OOM, crash) after persisting outputs. |
 | `2`, `3`, `4` | Propagated `cargo-mutants` status (missed, timeout, baseline fail) after copy. |
@@ -205,4 +211,6 @@ libFuzzer and `cargo-mutants` executables, verifying:
 - `outcomes.json`, `missed.txt`, and `diff/*` atomic placement for both `cargo mutants ...`
   (nested `mutants.out/`) and direct `cargo-mutants` (flat) layouts.
 - Strict rejection (exit `64`, zero writes to `/data`) of path traversal, slashes, whitespace,
-  invalid kinds, non-hex fuzz commits, zero budgets, missing commands, and `--output` overrides.
+  invalid kinds, non-hex fuzz commits, overlong crash names, empty or overlapping directories,
+  zero budgets, missing/empty/flag commands, and `-max_total_time`/`-artifact_prefix`/`--output`
+  overrides, plus exit `1` rejection of symlinked mutation outputs.
