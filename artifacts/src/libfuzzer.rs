@@ -1,3 +1,15 @@
+pub const CRASH_HASH_MIN_HEX_LEN: usize = 8;
+pub const CRASH_HASH_MAX_HEX_LEN: usize = crate::layout::SHA256_HEX_LEN;
+pub const ERROR_LINES_MAX: usize = 128;
+pub const ARTIFACT_PATHS_MAX: usize = 256;
+pub const STAT_LINE_TOKENS_MAX: usize = 64;
+
+const _: () = assert!(CRASH_HASH_MIN_HEX_LEN <= CRASH_HASH_MAX_HEX_LEN);
+const _: () = assert!(CRASH_HASH_MAX_HEX_LEN == crate::layout::SHA256_HEX_LEN);
+const _: () = assert!(ERROR_LINES_MAX > 0);
+const _: () = assert!(ARTIFACT_PATHS_MAX > 0);
+const _: () = assert!(STAT_LINE_TOKENS_MAX >= 16);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CrashKind {
@@ -25,26 +37,39 @@ impl CrashKind {
     }
 
     pub fn parse(value: &str) -> Result<Self, CrashNameError> {
-        match value.to_ascii_lowercase().as_str() {
-            "panic" => Ok(Self::Panic),
-            "asan" => Ok(Self::Asan),
-            "oom" | "out-of-memory" => Ok(Self::Oom),
-            "timeout" => Ok(Self::Timeout),
-            "leak" => Ok(Self::Leak),
-            "slow_unit" | "slow-unit" => Ok(Self::SlowUnit),
-            "crash" | "deadly-signal" => Ok(Self::Crash),
-            _ => Err(CrashNameError::UnknownKind(value.to_owned())),
+        if value.eq_ignore_ascii_case("panic") {
+            return Ok(Self::Panic);
         }
+        if value.eq_ignore_ascii_case("asan") {
+            return Ok(Self::Asan);
+        }
+        if value.eq_ignore_ascii_case("oom") || value.eq_ignore_ascii_case("out-of-memory") {
+            return Ok(Self::Oom);
+        }
+        if value.eq_ignore_ascii_case("timeout") {
+            return Ok(Self::Timeout);
+        }
+        if value.eq_ignore_ascii_case("leak") {
+            return Ok(Self::Leak);
+        }
+        if value.eq_ignore_ascii_case("slow_unit") || value.eq_ignore_ascii_case("slow-unit") {
+            return Ok(Self::SlowUnit);
+        }
+        if value.eq_ignore_ascii_case("crash") || value.eq_ignore_ascii_case("deadly-signal") {
+            return Ok(Self::Crash);
+        }
+        Err(CrashNameError::UnknownKind(value.to_owned()))
     }
 
     const fn priority(self) -> u8 {
         match self {
-            Self::Panic => 6,
-            Self::Asan => 5,
-            Self::Oom => 4,
-            Self::Timeout => 3,
-            Self::Leak => 2,
-            Self::SlowUnit | Self::Crash => 1,
+            Self::Panic => 7,
+            Self::Asan => 6,
+            Self::Oom => 5,
+            Self::Timeout => 4,
+            Self::Leak => 3,
+            Self::Crash => 2,
+            Self::SlowUnit => 1,
         }
     }
 }
@@ -58,6 +83,7 @@ impl std::fmt::Display for CrashKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CrashNameError {
     InvalidFormat,
+    TooLong { len: usize, max: usize },
     InvalidTarget,
     InvalidCommit,
     UnknownKind(String),
@@ -70,6 +96,9 @@ impl std::fmt::Display for CrashNameError {
             Self::InvalidFormat => {
                 formatter.write_str("crash name must match <target>-<commit>-<kind>-<hash>")
             },
+            Self::TooLong { len, max } => {
+                write!(formatter, "crash name length {len} exceeds maximum of {max} bytes")
+            },
             Self::InvalidTarget => formatter.write_str("invalid target name in crash artifact"),
             Self::InvalidCommit => formatter.write_str("invalid commit hash in crash artifact"),
             Self::UnknownKind(kind) => write!(formatter, "unknown crash kind '{kind}'"),
@@ -80,59 +109,140 @@ impl std::fmt::Display for CrashNameError {
 
 impl std::error::Error for CrashNameError {}
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct CrashArtifactName {
-    pub target: String,
-    pub commit: String,
-    pub kind: CrashKind,
-    pub hash: String,
+    target: String,
+    commit: String,
+    kind: CrashKind,
+    hash: String,
 }
 
 impl CrashArtifactName {
+    pub fn new(
+        target: &str,
+        commit: &str,
+        kind: CrashKind,
+        hash: &str,
+    ) -> Result<Self, CrashNameError> {
+        if crate::layout::validate_component(target, "target").is_err() || target.ends_with('-') {
+            return Err(CrashNameError::InvalidTarget);
+        }
+        if crate::layout::validate_hex(
+            commit,
+            "commit",
+            crate::layout::COMMIT_MIN_HEX_LEN,
+            crate::layout::COMMIT_MAX_HEX_LEN,
+        )
+        .is_err()
+        {
+            return Err(CrashNameError::InvalidCommit);
+        }
+        if crate::layout::validate_hex(hash, "hash", CRASH_HASH_MIN_HEX_LEN, CRASH_HASH_MAX_HEX_LEN)
+            .is_err()
+        {
+            return Err(CrashNameError::InvalidHash);
+        }
+
+        let formatted_len = target
+            .len()
+            .saturating_add(1)
+            .saturating_add(commit.len())
+            .saturating_add(1)
+            .saturating_add(kind.as_str().len())
+            .saturating_add(1)
+            .saturating_add(hash.len());
+        if formatted_len > crate::layout::SEGMENT_BYTES_MAX {
+            return Err(CrashNameError::TooLong {
+                len: formatted_len,
+                max: crate::layout::SEGMENT_BYTES_MAX,
+            });
+        }
+
+        Ok(Self {
+            target: target.to_owned(),
+            commit: commit.to_ascii_lowercase(),
+            kind,
+            hash: hash.to_ascii_lowercase(),
+        })
+    }
+
+    pub fn parse(name: &str) -> Result<Self, CrashNameError> {
+        if name.len() > crate::layout::SEGMENT_BYTES_MAX {
+            return Err(CrashNameError::TooLong {
+                len: name.len(),
+                max: crate::layout::SEGMENT_BYTES_MAX,
+            });
+        }
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+        {
+            return Err(CrashNameError::InvalidFormat);
+        }
+
+        let (before_hash, hash) = name.rsplit_once('-').ok_or(CrashNameError::InvalidFormat)?;
+        if crate::layout::validate_hex(hash, "hash", CRASH_HASH_MIN_HEX_LEN, CRASH_HASH_MAX_HEX_LEN)
+            .is_err()
+        {
+            return Err(CrashNameError::InvalidHash);
+        }
+
+        let (before_kind, kind) = split_crash_kind(before_hash)?;
+        let (target, commit) = before_kind.rsplit_once('-').ok_or(CrashNameError::InvalidFormat)?;
+
+        Self::new(target, commit, kind, hash)
+    }
+
+    #[must_use]
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    #[must_use]
+    pub fn commit(&self) -> &str {
+        &self.commit
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> CrashKind {
+        self.kind
+    }
+
+    #[must_use]
+    pub fn hash(&self) -> &str {
+        &self.hash
+    }
+
     #[must_use]
     pub fn format_file_name(&self) -> String {
-        format!("{}-{}-{}-{}", self.target, self.commit, self.kind.as_str(), self.hash)
+        let formatted =
+            format!("{}-{}-{}-{}", self.target, self.commit, self.kind.as_str(), self.hash);
+        assert!(formatted.len() <= crate::layout::SEGMENT_BYTES_MAX);
+        formatted
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for CrashArtifactName {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        struct RawCrashArtifactName {
+            target: String,
+            commit: String,
+            kind: CrashKind,
+            hash: String,
+        }
+
+        let raw = <RawCrashArtifactName as serde::Deserialize>::deserialize(deserializer)?;
+        Self::new(&raw.target, &raw.commit, raw.kind, &raw.hash).map_err(serde::de::Error::custom)
     }
 }
 
 pub fn parse_crash_name(name: &str) -> Result<CrashArtifactName, CrashNameError> {
-    if name.is_empty()
-        || name.contains('/')
-        || name.contains('\\')
-        || name.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
-    {
-        return Err(CrashNameError::InvalidFormat);
-    }
-
-    let (before_hash, hash) = name.rsplit_once('-').ok_or(CrashNameError::InvalidFormat)?;
-    if hash.len() < 8 || hash.len() > 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(CrashNameError::InvalidHash);
-    }
-
-    let (before_kind, kind) = split_crash_kind(before_hash)?;
-    let (target, commit) = before_kind.rsplit_once('-').ok_or(CrashNameError::InvalidFormat)?;
-
-    if crate::layout::validate_hex(
-        commit,
-        "commit",
-        crate::layout::COMMIT_MIN_HEX_LEN,
-        crate::layout::COMMIT_MAX_HEX_LEN,
-    )
-    .is_err()
-    {
-        return Err(CrashNameError::InvalidCommit);
-    }
-
-    if crate::layout::validate_component(target, "target").is_err() || target.ends_with('-') {
-        return Err(CrashNameError::InvalidTarget);
-    }
-
-    Ok(CrashArtifactName {
-        target: target.to_owned(),
-        commit: commit.to_ascii_lowercase(),
-        kind,
-        hash: hash.to_ascii_lowercase(),
-    })
+    CrashArtifactName::parse(name)
 }
 
 fn split_crash_kind(before_hash: &str) -> Result<(&str, CrashKind), CrashNameError> {
@@ -142,10 +252,11 @@ fn split_crash_kind(before_hash: &str) -> Result<(&str, CrashKind), CrashNameErr
         ("-deadly-signal", CrashKind::Crash),
     ];
 
-    let lower = before_hash.to_ascii_lowercase();
     for (suffix, kind) in HYPHENATED_KINDS {
-        if lower.ends_with(suffix) {
-            let prefix_len = before_hash.len() - suffix.len();
+        if let Some(prefix_len) = before_hash.len().checked_sub(suffix.len())
+            && before_hash.is_char_boundary(prefix_len)
+            && before_hash[prefix_len..].eq_ignore_ascii_case(suffix)
+        {
             return Ok((&before_hash[..prefix_len], kind));
         }
     }
@@ -177,6 +288,14 @@ pub struct LibFuzzerReport {
     pub artifact_paths: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorLineRole {
+    Panic,
+    ErrorHeader,
+    Summary,
+    Detail,
+}
+
 #[must_use]
 pub fn parse_stat_line(line: &str) -> Option<LibFuzzerStats> {
     parse_stat_line_with_event(line).map(|(stats, _)| stats)
@@ -185,7 +304,7 @@ pub fn parse_stat_line(line: &str) -> Option<LibFuzzerStats> {
 fn parse_stat_line_with_event(line: &str) -> Option<(LibFuzzerStats, bool)> {
     let mut tokens = line.split_whitespace();
     let first = tokens.next()?;
-    let executions = first.strip_prefix('#')?.parse::<u64>().ok()?;
+    let executions = parse_ascii_u64(first.strip_prefix('#')?)?;
     let event = tokens.next()?;
     let is_done = event == "DONE";
 
@@ -194,22 +313,32 @@ fn parse_stat_line_with_event(line: &str) -> Option<(LibFuzzerStats, bool)> {
     let mut corpus = None;
     let mut execs_per_sec = None;
     let mut rss_mb = None;
+    let mut seen_tokens: usize = 0;
 
     while let Some(token) = tokens.next() {
+        seen_tokens += 1;
+        if seen_tokens > STAT_LINE_TOKENS_MAX {
+            return None;
+        }
         match token {
             "cov:" => {
-                coverage_edges = tokens.next().and_then(|value| value.parse::<u64>().ok());
+                seen_tokens += 1;
+                coverage_edges = tokens.next().and_then(parse_ascii_u64);
             },
             "ft:" => {
-                features = tokens.next().and_then(|value| value.parse::<u64>().ok());
+                seen_tokens += 1;
+                features = tokens.next().and_then(parse_ascii_u64);
             },
             "corp:" => {
+                seen_tokens += 1;
                 corpus = tokens.next().and_then(parse_corpus_pair);
             },
             "exec/s:" => {
-                execs_per_sec = tokens.next().and_then(|value| value.parse::<u64>().ok());
+                seen_tokens += 1;
+                execs_per_sec = tokens.next().and_then(parse_ascii_u64);
             },
             "rss:" => {
+                seen_tokens += 1;
                 rss_mb = tokens.next().and_then(parse_rss_mb);
             },
             _ => {},
@@ -231,62 +360,81 @@ fn parse_stat_line_with_event(line: &str) -> Option<(LibFuzzerStats, bool)> {
     ))
 }
 
+fn parse_ascii_u64(value: &str) -> Option<u64> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u64>().ok()
+}
+
+fn split_number_and_unit(value: &str) -> (&str, &str) {
+    let split = value.bytes().position(|byte| !byte.is_ascii_digit()).unwrap_or(value.len());
+    value.split_at(split)
+}
+
 fn parse_corpus_pair(value: &str) -> Option<(u64, u64)> {
     let (count_str, size_str) = value.split_once('/')?;
-    let count = count_str.parse::<u64>().ok()?;
+    let count = parse_ascii_u64(count_str)?;
     let bytes = parse_byte_size(size_str)?;
     Some((count, bytes))
 }
 
 fn parse_byte_size(value: &str) -> Option<u64> {
-    let lower = value.to_ascii_lowercase();
-    if let Some(number) = lower.strip_suffix("gb") {
-        return number.parse::<u64>().ok()?.checked_mul(1024 * 1024 * 1024);
+    let (digits, unit) = split_number_and_unit(value);
+    let number = parse_ascii_u64(digits)?;
+    if unit.eq_ignore_ascii_case("gb") {
+        return number.checked_mul(1024 * 1024 * 1024);
     }
-    if let Some(number) = lower.strip_suffix("mb") {
-        return number.parse::<u64>().ok()?.checked_mul(1024 * 1024);
+    if unit.eq_ignore_ascii_case("mb") {
+        return number.checked_mul(1024 * 1024);
     }
-    if let Some(number) = lower.strip_suffix("kb") {
-        return number.parse::<u64>().ok()?.checked_mul(1024);
+    if unit.eq_ignore_ascii_case("kb") {
+        return number.checked_mul(1024);
     }
-    if let Some(number) = lower.strip_suffix('b') {
-        return number.parse::<u64>().ok();
+    if unit.is_empty() || unit.eq_ignore_ascii_case("b") {
+        return Some(number);
     }
-    lower.parse::<u64>().ok()
+    None
 }
 
 fn parse_rss_mb(value: &str) -> Option<u64> {
-    let lower = value.to_ascii_lowercase();
-    if let Some(number) = lower.strip_suffix("mb") {
-        return number.parse::<u64>().ok();
+    let (digits, unit) = split_number_and_unit(value);
+    let number = parse_ascii_u64(digits)?;
+    if unit.is_empty() || unit.eq_ignore_ascii_case("mb") {
+        return Some(number);
     }
-    if let Some(number) = lower.strip_suffix("gb") {
-        return number.parse::<u64>().ok()?.checked_mul(1024);
+    if unit.eq_ignore_ascii_case("gb") {
+        return number.checked_mul(1024);
     }
-    if let Some(number) = lower.strip_suffix("kb") {
-        return Some(number.parse::<u64>().ok()? / 1024);
+    if unit.eq_ignore_ascii_case("kb") {
+        return Some(floor_div_u64(number, 1024));
     }
-    if let Some(number) = lower.strip_suffix('b') {
-        return Some(number.parse::<u64>().ok()? / (1024 * 1024));
+    if unit.eq_ignore_ascii_case("b") {
+        return Some(floor_div_u64(number, 1024 * 1024));
     }
-    lower.parse::<u64>().ok()
+    None
+}
+
+fn floor_div_u64(dividend: u64, divisor: u64) -> u64 {
+    assert!(divisor > 0);
+    dividend / divisor
 }
 
 #[must_use]
 pub fn parse_log(log: &str) -> LibFuzzerReport {
-    let lines: Vec<&str> = log.lines().collect();
+    let mut lines = log.lines().peekable();
     let mut stats = None;
     let mut completed = false;
     let mut crash_kind: Option<CrashKind> = None;
+    let mut inferred_artifact_kind: Option<CrashKind> = None;
     let mut panic_summary: Option<String> = None;
-    let mut primary_error: Option<String> = None;
-    let mut summary_line: Option<String> = None;
+    let mut primary_error: Option<(CrashKind, String)> = None;
+    let mut summary_line: Option<(CrashKind, String)> = None;
     let mut error_lines = Vec::new();
     let mut artifact_paths = Vec::new();
 
-    let mut index = 0;
-    while index < lines.len() {
-        let trimmed = lines[index].trim();
+    while let Some(raw_line) = lines.next() {
+        let trimmed = raw_line.trim();
         if let Some((parsed, is_done)) = parse_stat_line_with_event(trimmed) {
             stats = Some(parsed);
             if is_done {
@@ -297,56 +445,85 @@ pub fn parse_log(log: &str) -> LibFuzzerReport {
         if let Some((_, path)) = trimmed.split_once("Test unit written to ") {
             let candidate = path.trim();
             if !candidate.is_empty() {
-                artifact_paths.push(candidate.to_owned());
+                if let Some(inferred) = infer_kind_from_artifact_path(candidate) {
+                    update_crash_kind(&mut inferred_artifact_kind, inferred);
+                }
+                if artifact_paths.len() < ARTIFACT_PATHS_MAX {
+                    artifact_paths.push(candidate.to_owned());
+                }
             }
         }
 
-        if let Some((kind, is_panic, is_error_header, is_summary)) = classify_error_line(trimmed) {
+        if let Some((kind, role)) = classify_error_line(trimmed) {
             update_crash_kind(&mut crash_kind, kind);
-            error_lines.push(trimmed.to_owned());
+            push_bounded(&mut error_lines, trimmed.to_owned(), ERROR_LINES_MAX);
 
-            if is_panic {
-                let mut combined = trimmed.to_owned();
-                if trimmed.ends_with(':')
-                    && let Some(next_line) = lines.get(index + 1)
-                {
-                    let next_trimmed = next_line.trim();
-                    if !next_trimmed.is_empty()
-                        && !next_trimmed.starts_with("note:")
-                        && !next_trimmed.starts_with("stack backtrace:")
-                        && !next_trimmed.starts_with("==")
+            match role {
+                ErrorLineRole::Panic => {
+                    let mut combined = trimmed.to_owned();
+                    if trimmed.ends_with(':')
+                        && let Some(&next_line) = lines.peek()
                     {
-                        error_lines.push(next_trimmed.to_owned());
-                        combined.push(' ');
-                        combined.push_str(next_trimmed);
-                        index += 1;
+                        let next_trimmed = next_line.trim();
+                        if is_panic_message_continuation(next_trimmed) {
+                            let consumed = lines.next();
+                            assert!(consumed.is_some());
+                            push_bounded(
+                                &mut error_lines,
+                                next_trimmed.to_owned(),
+                                ERROR_LINES_MAX,
+                            );
+                            combined.push(' ');
+                            combined.push_str(next_trimmed);
+                        }
                     }
-                }
-                if panic_summary.is_none() {
-                    panic_summary = Some(combined);
-                }
-            } else if is_error_header && primary_error.is_none() {
-                primary_error = Some(trimmed.to_owned());
-            } else if is_summary && summary_line.is_none() {
-                summary_line = Some(trimmed.to_owned());
+                    if panic_summary.is_none() {
+                        panic_summary = Some(combined);
+                    }
+                },
+                ErrorLineRole::ErrorHeader => {
+                    update_prioritized_line(&mut primary_error, kind, trimmed);
+                },
+                ErrorLineRole::Summary => {
+                    update_prioritized_line(&mut summary_line, kind, trimmed);
+                },
+                ErrorLineRole::Detail => {},
             }
         }
-
-        index += 1;
     }
 
     if crash_kind.is_none() {
-        for path in &artifact_paths {
-            if let Some(inferred) = infer_kind_from_artifact_path(path) {
-                update_crash_kind(&mut crash_kind, inferred);
-            }
-        }
+        crash_kind = inferred_artifact_kind;
     }
 
-    let error_summary =
-        panic_summary.or(primary_error).or(summary_line).or_else(|| error_lines.first().cloned());
+    let error_summary = panic_summary
+        .or_else(|| primary_error.map(|(_, line)| line))
+        .or_else(|| summary_line.map(|(_, line)| line))
+        .or_else(|| error_lines.first().cloned());
+
+    assert!(error_lines.len() <= ERROR_LINES_MAX);
+    assert!(artifact_paths.len() <= ARTIFACT_PATHS_MAX);
+    if error_summary.is_some() {
+        assert!(crash_kind.is_some());
+    }
 
     LibFuzzerReport { stats, completed, crash_kind, error_summary, error_lines, artifact_paths }
+}
+
+fn push_bounded(target: &mut Vec<String>, value: String, max_len: usize) {
+    if target.len() < max_len {
+        target.push(value);
+    }
+}
+
+fn is_panic_message_continuation(line: &str) -> bool {
+    !line.is_empty()
+        && !line.starts_with("note:")
+        && !line.starts_with("stack backtrace:")
+        && !line.starts_with("==")
+        && !line.contains("Test unit written to ")
+        && classify_error_line(line).is_none()
+        && parse_stat_line_with_event(line).is_none()
 }
 
 fn update_crash_kind(current: &mut Option<CrashKind>, candidate: CrashKind) {
@@ -356,53 +533,63 @@ fn update_crash_kind(current: &mut Option<CrashKind>, candidate: CrashKind) {
     }
 }
 
-fn classify_error_line(line: &str) -> Option<(CrashKind, bool, bool, bool)> {
+fn update_prioritized_line(current: &mut Option<(CrashKind, String)>, kind: CrashKind, line: &str) {
+    match current {
+        Some((existing_kind, _)) if existing_kind.priority() >= kind.priority() => {},
+        _ => *current = Some((kind, line.to_owned())),
+    }
+}
+
+fn classify_error_line(line: &str) -> Option<(CrashKind, ErrorLineRole)> {
     if line.contains("panicked at ") {
-        return Some((CrashKind::Panic, true, false, false));
+        return Some((CrashKind::Panic, ErrorLineRole::Panic));
     }
     if line.contains("ERROR: AddressSanitizer:") {
-        return Some((CrashKind::Asan, false, true, false));
+        return Some((CrashKind::Asan, ErrorLineRole::ErrorHeader));
     }
     if line.contains("SUMMARY: AddressSanitizer:") {
-        return Some((CrashKind::Asan, false, false, true));
+        return Some((CrashKind::Asan, ErrorLineRole::Summary));
     }
     if line.contains("ERROR: LeakSanitizer:") {
-        return Some((CrashKind::Leak, false, true, false));
+        return Some((CrashKind::Leak, ErrorLineRole::ErrorHeader));
     }
     if line.contains("SUMMARY: LeakSanitizer:") {
-        return Some((CrashKind::Leak, false, false, true));
+        return Some((CrashKind::Leak, ErrorLineRole::Summary));
     }
     if line.contains("ERROR: libFuzzer: out-of-memory") {
-        return Some((CrashKind::Oom, false, true, false));
+        return Some((CrashKind::Oom, ErrorLineRole::ErrorHeader));
     }
     if line.contains("SUMMARY: libFuzzer: out-of-memory") {
-        return Some((CrashKind::Oom, false, false, true));
+        return Some((CrashKind::Oom, ErrorLineRole::Summary));
     }
     if line.contains("ERROR: libFuzzer: timeout") {
-        return Some((CrashKind::Timeout, false, true, false));
+        return Some((CrashKind::Timeout, ErrorLineRole::ErrorHeader));
     }
     if line.contains("SUMMARY: libFuzzer: timeout") {
-        return Some((CrashKind::Timeout, false, false, true));
+        return Some((CrashKind::Timeout, ErrorLineRole::Summary));
     }
     if line.starts_with("ALARM: working on the last Unit") {
-        return Some((CrashKind::Timeout, false, false, false));
+        return Some((CrashKind::Timeout, ErrorLineRole::Detail));
     }
     if line.contains("ERROR: libFuzzer: deadly signal")
         || line.contains("ERROR: libFuzzer: fuzz target exited")
     {
-        return Some((CrashKind::Crash, false, true, false));
+        return Some((CrashKind::Crash, ErrorLineRole::ErrorHeader));
     }
     if line.contains("SUMMARY: libFuzzer:") {
-        return Some((CrashKind::Crash, false, false, true));
+        return Some((CrashKind::Crash, ErrorLineRole::Summary));
     }
     if line.contains("runtime error:") {
-        return Some((CrashKind::Asan, false, true, false));
+        return Some((CrashKind::Asan, ErrorLineRole::ErrorHeader));
     }
     None
 }
 
 fn infer_kind_from_artifact_path(path: &str) -> Option<CrashKind> {
-    let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let file_name = match path.rsplit_once(['/', '\\']) {
+        Some((_, name)) => name,
+        None => path,
+    };
     if file_name.starts_with("oom-") {
         return Some(CrashKind::Oom);
     }

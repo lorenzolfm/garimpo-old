@@ -65,7 +65,8 @@ Each artifact class has a distinct lifecycle enforced by `artifacts::retention::
 
 - **Storage budget guard:** An optional total-byte budget (`max_total_bytes`) may be configured.
   When remaining storage still exceeds the budget after age expiry, the planner reclaims oldest
-  run logs first, then oldest mutation reports beyond the per-target floor (`report_min_keep`).
+  run logs first, then oldest mutation reports beyond the per-target floor
+  (`report_min_keep_per_group`).
   Unacknowledged crashes and persistent corpora are never eligible for automated pruning.
 - **Execution:** A daily leader-elected `artifact-retention` cron in the root `garimpo` binary
   queries indexed artifacts from Postgres, calls `artifacts::retention::plan_pruning` with the

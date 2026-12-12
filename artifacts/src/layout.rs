@@ -6,6 +6,11 @@ pub const SHA256_HEX_LEN: usize = 64;
 pub const COMMIT_MIN_HEX_LEN: usize = 7;
 pub const COMMIT_MAX_HEX_LEN: usize = 40;
 
+const _: () = assert!(SEGMENT_BYTES_MAX <= PATH_BYTES_MAX);
+const _: () = assert!(SHA256_HEX_LEN == 64);
+const _: () = assert!(COMMIT_MIN_HEX_LEN <= COMMIT_MAX_HEX_LEN);
+const _: () = assert!("projects/".len() + SEGMENT_BYTES_MAX <= PATH_BYTES_MAX);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathError {
     Empty,
@@ -65,12 +70,15 @@ impl Sha256Hex {
             out.push(char::from(HEX[usize::from(byte >> 4)]));
             out.push(char::from(HEX[usize::from(byte & 0x0f)]));
         }
+        assert_eq!(out.len(), SHA256_HEX_LEN);
         Self(out)
     }
 
     pub fn parse(text: &str) -> Result<Self, PathError> {
         validate_hex(text, "sha256", SHA256_HEX_LEN, SHA256_HEX_LEN)?;
-        Ok(Self(text.to_ascii_lowercase()))
+        let normalized = text.to_ascii_lowercase();
+        assert_eq!(normalized.len(), SHA256_HEX_LEN);
+        Ok(Self(normalized))
     }
 
     #[must_use]
@@ -161,7 +169,12 @@ impl RelativePath {
 
     #[must_use]
     pub fn file_name(&self) -> &str {
-        self.0.rsplit('/').next().unwrap_or(&self.0)
+        let name = match self.0.rsplit_once('/') {
+            Some((_, name)) => name,
+            None => &self.0,
+        };
+        assert_ne!(name, "");
+        name
     }
 
     pub fn join_segment(&self, segment: &str) -> Result<Self, PathError> {
@@ -181,6 +194,8 @@ impl RelativePath {
         combined.push_str(&self.0);
         combined.push('/');
         combined.push_str(&suffix.0);
+        assert_eq!(combined.len(), len);
+        assert!(combined.len() <= PATH_BYTES_MAX);
         Ok(Self(combined))
     }
 
@@ -231,7 +246,10 @@ impl Layout {
 
     #[must_use]
     pub fn project_dir(&self) -> RelativePath {
-        RelativePath(format!("projects/{}", self.project_slug))
+        let raw = format!("projects/{}", self.project_slug);
+        assert!(raw.len() <= PATH_BYTES_MAX);
+        assert_ne!(self.project_slug, "");
+        RelativePath(raw)
     }
 
     pub fn corpus_dir(&self, target: &str) -> Result<RelativePath, PathError> {
@@ -254,13 +272,19 @@ impl Layout {
     ) -> Result<RelativePath, PathError> {
         validate_component(run_id, "run_id")?;
         validate_component(target, "target")?;
+        if target.ends_with('-') {
+            return Err(PathError::InvalidComponent { field: "target" });
+        }
         validate_hex(commit, "commit", COMMIT_MIN_HEX_LEN, COMMIT_MAX_HEX_LEN)?;
         let commit_lower = commit.to_ascii_lowercase();
         let file = format!("{target}-{commit_lower}-{}-{sha256}", kind.as_str());
         if file.len() > SEGMENT_BYTES_MAX {
             return Err(PathError::TooLong { len: file.len(), max: SEGMENT_BYTES_MAX });
         }
-        RelativePath::parse(&format!("projects/{}/crashes/{run_id}/{file}", self.project_slug))
+        let path =
+            RelativePath::parse(&format!("projects/{}/crashes/{run_id}/{file}", self.project_slug));
+        assert!(path.is_ok());
+        path
     }
 
     pub fn crash_artifact_for_bytes(
@@ -319,7 +343,7 @@ pub(crate) fn validate_component(value: &str, field: &'static str) -> Result<(),
             return Err(PathError::ControlCharacter);
         }
     }
-    if value.starts_with('.') {
+    if value.starts_with('.') || value.starts_with('-') {
         return Err(PathError::InvalidComponent { field });
     }
     if !value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
@@ -335,6 +359,8 @@ pub(crate) fn validate_hex(
     min_len: usize,
     max_len: usize,
 ) -> Result<(), PathError> {
+    assert!(min_len > 0);
+    assert!(min_len <= max_len);
     if value.len() < min_len
         || value.len() > max_len
         || !value.bytes().all(|byte| byte.is_ascii_hexdigit())

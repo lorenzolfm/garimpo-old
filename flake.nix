@@ -211,6 +211,7 @@
           clippyFuzzRun = "-p fuzz --features libfuzzer --lib --bins";
 
           isolatedCrates = [
+            "artifacts"
             "blind_index"
             "database"
             "features"
