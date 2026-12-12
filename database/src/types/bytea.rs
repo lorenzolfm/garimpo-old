@@ -539,6 +539,7 @@ mod tests {
     fn sha256_digest_takes_32_bytes_and_refuses_other_lengths() {
         let digest = crate::types::bytea::Sha256Digest::from([0xab; 32]);
         assert_eq!(digest.as_bytes(), &[0xab; 32]);
+        assert_eq!(&*digest, &[0xab; 32]);
         assert_eq!(crate::types::bytea::Sha256Digest::try_from([0xab; 32].as_slice()), Ok(digest));
         assert_eq!(crate::types::bytea::Sha256Digest::try_from(vec![0xab; 32]), Ok(digest));
         for count in [0, 1, 31, 33, 64] {

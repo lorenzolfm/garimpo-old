@@ -1,5 +1,3 @@
-use std::io::Write as _;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnknownEnumValue {
     enum_name: &'static str,
@@ -14,26 +12,11 @@ impl std::fmt::Display for UnknownEnumValue {
 
 impl std::error::Error for UnknownEnumValue {}
 
-trait PgEnum: Sized + Copy {
-    const PG_NAME: &'static str;
-
-    fn as_label(self) -> &'static str;
-
-    fn from_label(text: &str) -> Option<Self>;
-}
-
 macro_rules! impl_pg_enum {
-    ($name:ident, $sql:ident) => {
-        impl $name {
-            #[must_use]
-            pub const fn as_str(self) -> &'static str {
-                self.label()
-            }
-        }
-
+    ($name:ident as $pg_name:literal over $sql:ident) => {
         impl std::fmt::Display for $name {
             fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str(self.label())
+                formatter.write_str(self.as_str())
             }
         }
 
@@ -41,10 +24,11 @@ macro_rules! impl_pg_enum {
             type Err = UnknownEnumValue;
 
             fn from_str(text: &str) -> Result<Self, Self::Err> {
-                <Self as PgEnum>::from_label(text).ok_or_else(|| UnknownEnumValue {
-                    enum_name: <Self as PgEnum>::PG_NAME,
-                    value: text.to_owned(),
-                })
+                Self::ALL
+                    .iter()
+                    .copied()
+                    .find(|variant| variant.as_str() == text)
+                    .ok_or_else(|| UnknownEnumValue { enum_name: $pg_name, value: text.to_owned() })
             }
         }
 
@@ -53,7 +37,7 @@ macro_rules! impl_pg_enum {
                 &'bytes self,
                 out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
             ) -> diesel::serialize::Result {
-                out.write_all(<Self as PgEnum>::as_label(*self).as_bytes())?;
+                std::io::Write::write_all(out, self.as_str().as_bytes())?;
                 Ok(diesel::serialize::IsNull::No)
             }
         }
@@ -86,7 +70,10 @@ pub enum TestKind {
 }
 
 impl TestKind {
-    const fn label(self) -> &'static str {
+    const ALL: &[Self] = &[Self::Fuzz, Self::Mutation];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Fuzz => "fuzz",
             Self::Mutation => "mutation",
@@ -94,23 +81,7 @@ impl TestKind {
     }
 }
 
-impl PgEnum for TestKind {
-    const PG_NAME: &'static str = "test_kind";
-
-    fn as_label(self) -> &'static str {
-        self.label()
-    }
-
-    fn from_label(text: &str) -> Option<Self> {
-        match text {
-            "fuzz" => Some(Self::Fuzz),
-            "mutation" => Some(Self::Mutation),
-            _ => None,
-        }
-    }
-}
-
-impl_pg_enum!(TestKind, TestKind);
+impl_pg_enum!(TestKind as "test_kind" over TestKind);
 
 #[derive(
     Debug,
@@ -131,7 +102,10 @@ pub enum SlotStatus {
 }
 
 impl SlotStatus {
-    const fn label(self) -> &'static str {
+    const ALL: &[Self] = &[Self::Scheduled, Self::Active, Self::Completed, Self::Cancelled];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Scheduled => "scheduled",
             Self::Active => "active",
@@ -141,25 +115,7 @@ impl SlotStatus {
     }
 }
 
-impl PgEnum for SlotStatus {
-    const PG_NAME: &'static str = "slot_status";
-
-    fn as_label(self) -> &'static str {
-        self.label()
-    }
-
-    fn from_label(text: &str) -> Option<Self> {
-        match text {
-            "scheduled" => Some(Self::Scheduled),
-            "active" => Some(Self::Active),
-            "completed" => Some(Self::Completed),
-            "cancelled" => Some(Self::Cancelled),
-            _ => None,
-        }
-    }
-}
-
-impl_pg_enum!(SlotStatus, SlotStatus);
+impl_pg_enum!(SlotStatus as "slot_status" over SlotStatus);
 
 #[derive(
     Debug,
@@ -184,7 +140,19 @@ pub enum RunStatus {
 }
 
 impl RunStatus {
-    const fn label(self) -> &'static str {
+    const ALL: &[Self] = &[
+        Self::Scheduled,
+        Self::Running,
+        Self::Stopping,
+        Self::Completed,
+        Self::Crashed,
+        Self::Incomplete,
+        Self::Preempted,
+        Self::Failed,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Scheduled => "scheduled",
             Self::Running => "running",
@@ -198,29 +166,7 @@ impl RunStatus {
     }
 }
 
-impl PgEnum for RunStatus {
-    const PG_NAME: &'static str = "run_status";
-
-    fn as_label(self) -> &'static str {
-        self.label()
-    }
-
-    fn from_label(text: &str) -> Option<Self> {
-        match text {
-            "scheduled" => Some(Self::Scheduled),
-            "running" => Some(Self::Running),
-            "stopping" => Some(Self::Stopping),
-            "completed" => Some(Self::Completed),
-            "crashed" => Some(Self::Crashed),
-            "incomplete" => Some(Self::Incomplete),
-            "preempted" => Some(Self::Preempted),
-            "failed" => Some(Self::Failed),
-            _ => None,
-        }
-    }
-}
-
-impl_pg_enum!(RunStatus, RunStatus);
+impl_pg_enum!(RunStatus as "run_status" over RunStatus);
 
 #[derive(
     Debug,
@@ -244,7 +190,18 @@ pub enum RunTargetStatus {
 }
 
 impl RunTargetStatus {
-    const fn label(self) -> &'static str {
+    const ALL: &[Self] = &[
+        Self::Pending,
+        Self::Running,
+        Self::Completed,
+        Self::Crashed,
+        Self::Preempted,
+        Self::Skipped,
+        Self::Failed,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::Running => "running",
@@ -257,28 +214,7 @@ impl RunTargetStatus {
     }
 }
 
-impl PgEnum for RunTargetStatus {
-    const PG_NAME: &'static str = "run_target_status";
-
-    fn as_label(self) -> &'static str {
-        self.label()
-    }
-
-    fn from_label(text: &str) -> Option<Self> {
-        match text {
-            "pending" => Some(Self::Pending),
-            "running" => Some(Self::Running),
-            "completed" => Some(Self::Completed),
-            "crashed" => Some(Self::Crashed),
-            "preempted" => Some(Self::Preempted),
-            "skipped" => Some(Self::Skipped),
-            "failed" => Some(Self::Failed),
-            _ => None,
-        }
-    }
-}
-
-impl_pg_enum!(RunTargetStatus, RunTargetStatus);
+impl_pg_enum!(RunTargetStatus as "run_target_status" over RunTargetStatus);
 
 #[derive(
     Debug,
@@ -299,7 +235,10 @@ pub enum ArtifactKind {
 }
 
 impl ArtifactKind {
-    const fn label(self) -> &'static str {
+    const ALL: &[Self] = &[Self::Crash, Self::CorpusSummary, Self::MutationReport, Self::Log];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Crash => "crash",
             Self::CorpusSummary => "corpus_summary",
@@ -309,25 +248,7 @@ impl ArtifactKind {
     }
 }
 
-impl PgEnum for ArtifactKind {
-    const PG_NAME: &'static str = "artifact_kind";
-
-    fn as_label(self) -> &'static str {
-        self.label()
-    }
-
-    fn from_label(text: &str) -> Option<Self> {
-        match text {
-            "crash" => Some(Self::Crash),
-            "corpus_summary" => Some(Self::CorpusSummary),
-            "mutation_report" => Some(Self::MutationReport),
-            "log" => Some(Self::Log),
-            _ => None,
-        }
-    }
-}
-
-impl_pg_enum!(ArtifactKind, ArtifactKind);
+impl_pg_enum!(ArtifactKind as "artifact_kind" over ArtifactKind);
 
 #[cfg(test)]
 mod tests {
@@ -338,7 +259,10 @@ mod tests {
             assert_eq!(value.as_str().parse::<crate::types::enums::TestKind>(), Ok(value));
             assert_eq!(value.to_string(), value.as_str());
         }
-        assert!("unknown".parse::<crate::types::enums::TestKind>().is_err());
+        assert_eq!(
+            "unknown".parse::<crate::types::enums::TestKind>().unwrap_err().to_string(),
+            "unknown test_kind value \"unknown\""
+        );
 
         for value in [
             crate::types::enums::SlotStatus::Scheduled,
@@ -347,8 +271,12 @@ mod tests {
             crate::types::enums::SlotStatus::Cancelled,
         ] {
             assert_eq!(value.as_str().parse::<crate::types::enums::SlotStatus>(), Ok(value));
+            assert_eq!(value.to_string(), value.as_str());
         }
-        assert!("unknown".parse::<crate::types::enums::SlotStatus>().is_err());
+        assert_eq!(
+            "unknown".parse::<crate::types::enums::SlotStatus>().unwrap_err().to_string(),
+            "unknown slot_status value \"unknown\""
+        );
 
         for value in [
             crate::types::enums::RunStatus::Scheduled,
@@ -361,8 +289,12 @@ mod tests {
             crate::types::enums::RunStatus::Failed,
         ] {
             assert_eq!(value.as_str().parse::<crate::types::enums::RunStatus>(), Ok(value));
+            assert_eq!(value.to_string(), value.as_str());
         }
-        assert!("unknown".parse::<crate::types::enums::RunStatus>().is_err());
+        assert_eq!(
+            "unknown".parse::<crate::types::enums::RunStatus>().unwrap_err().to_string(),
+            "unknown run_status value \"unknown\""
+        );
 
         for value in [
             crate::types::enums::RunTargetStatus::Pending,
@@ -374,8 +306,12 @@ mod tests {
             crate::types::enums::RunTargetStatus::Failed,
         ] {
             assert_eq!(value.as_str().parse::<crate::types::enums::RunTargetStatus>(), Ok(value));
+            assert_eq!(value.to_string(), value.as_str());
         }
-        assert!("unknown".parse::<crate::types::enums::RunTargetStatus>().is_err());
+        assert_eq!(
+            "unknown".parse::<crate::types::enums::RunTargetStatus>().unwrap_err().to_string(),
+            "unknown run_target_status value \"unknown\""
+        );
 
         for value in [
             crate::types::enums::ArtifactKind::Crash,
@@ -384,7 +320,11 @@ mod tests {
             crate::types::enums::ArtifactKind::Log,
         ] {
             assert_eq!(value.as_str().parse::<crate::types::enums::ArtifactKind>(), Ok(value));
+            assert_eq!(value.to_string(), value.as_str());
         }
-        assert!("unknown".parse::<crate::types::enums::ArtifactKind>().is_err());
+        assert_eq!(
+            "unknown".parse::<crate::types::enums::ArtifactKind>().unwrap_err().to_string(),
+            "unknown artifact_kind value \"unknown\""
+        );
     }
 }

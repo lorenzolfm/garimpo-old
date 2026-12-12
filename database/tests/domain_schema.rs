@@ -692,6 +692,10 @@ async fn domain_schema_allows_valid_run_lifecycle_and_diesel_type_round_trips() 
             let run_target = database::schema::run_targets::table
                 .filter(database::schema::run_targets::run_id.eq(run.id))
                 .filter(database::schema::run_targets::target_id.eq(target.id))
+                .filter(
+                    database::schema::run_targets::status
+                        .eq(database::types::RunTargetStatus::Crashed),
+                )
                 .select(RunTargetRow::as_select())
                 .load_one(connection)
                 .await?;

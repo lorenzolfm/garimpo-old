@@ -8,7 +8,7 @@ const fn is_ascii_slug_char(byte: u8) -> bool {
 
 const fn is_valid_words(text: &str, allow_underscore: bool) -> bool {
     let bytes = text.as_bytes();
-    if bytes.is_empty() || bytes.len() > SLUG_SIZE_MAX {
+    if bytes.len() > SLUG_SIZE_MAX {
         return false;
     }
     let mut index = 0;
@@ -162,6 +162,8 @@ mod tests {
     #[test]
     fn project_slug_and_capacity_unit_refuse_invalid_inputs() {
         let too_long = "a".repeat(crate::types::slug::SLUG_SIZE_MAX + 1);
+        assert!(!crate::types::slug::ProjectSlug::is_valid(""));
+        assert!(!crate::types::slug::ProjectSlug::is_valid(&too_long));
         assert_eq!(
             "".parse::<crate::types::slug::ProjectSlug>(),
             Err(crate::types::slug::SlugError::Empty)

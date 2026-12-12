@@ -41,10 +41,7 @@ pub struct ArtifactRelativePath(String);
 impl ArtifactRelativePath {
     #[must_use]
     pub fn is_valid(text: &str) -> bool {
-        if text.is_empty() || text.len() > ARTIFACT_RELATIVE_PATH_SIZE_MAX {
-            return false;
-        }
-        if text.starts_with('/') || text.ends_with('/') {
+        if text.len() > ARTIFACT_RELATIVE_PATH_SIZE_MAX {
             return false;
         }
         if text.chars().any(|character| character == '\\' || character.is_control()) {
@@ -146,6 +143,8 @@ mod tests {
     #[test]
     fn refuses_unsafe_or_malformed_paths() {
         let too_long = "a".repeat(crate::types::path::ARTIFACT_RELATIVE_PATH_SIZE_MAX + 1);
+        assert!(!crate::types::path::ArtifactRelativePath::is_valid(""));
+        assert!(!crate::types::path::ArtifactRelativePath::is_valid(&too_long));
         assert_eq!(
             "".parse::<crate::types::path::ArtifactRelativePath>(),
             Err(crate::types::path::ArtifactRelativePathError::Empty)
