@@ -868,6 +868,10 @@
             inherit pkgs postgres sandboxTestPostgres;
           };
 
+          runnerEntrypointBundle = import ./nix/runner-entrypoint.nix {
+            inherit pkgs systems;
+          };
+
           dev = import ./nix/dev {
             inherit
               pkgs
@@ -891,6 +895,7 @@
           packages = {
             inherit dev garimpo web;
             default = garimpo;
+            runnerEntrypoint = runnerEntrypointBundle.package;
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             inherit image webImage;
@@ -911,6 +916,7 @@
                 ;
               lineWidth = lineWidthCheck;
               inherit selectExpressionsAreOneValue testOnlyQueries vulnixWhitelist;
+              runnerEntrypoint = runnerEntrypointBundle.check;
               testPostgres = testPostgresCheck;
             };
 
