@@ -34,11 +34,19 @@
     }
 
     to_nextest=false
-    scope_test_packages=true
+    two_pass=true
+    output_dir=
     previous=
     for arg in "$@"; do
       refuse_nextest "$arg"
       if [ "$to_nextest" = false ]; then
+        case "$previous" in
+          -o | --output)
+            output_dir="$arg"
+            previous=
+            continue
+            ;;
+        esac
         case "$arg" in
           --) to_nextest=true ;;
           -t | -t* | --timeout | --timeout=* | --minimum-test-timeout | --minimum-test-timeout=* \
@@ -52,10 +60,16 @@
             value="''${arg#-C}"
             refuse_nextest "''${value#=}"
             ;;
-          -h | --help | --version | --list | --list-files | --emit-schema | --emit-schema=* \
-            | --completions | --completions=* | --Zmutate-file | --Zmutate-file=* \
-            | --test-workspace | --test-workspace=* | --test-package | --test-package=*)
-            scope_test_packages=false
+          --output=*) output_dir="''${arg#--output=}" ;;
+          -o?*)
+            value="''${arg#-o}"
+            output_dir="''${value#=}"
+            ;;
+          --test-workspace | --test-workspace=* | --test-package | --test-package=* \
+            | --iterate | --shard | --shard=* | --list | --list-files | --check \
+            | --emit-schema | --emit-schema=* | --completions | --completions=* \
+            | --Zmutate-file | --Zmutate-file=* | -h | --help | --version)
+            two_pass=false
             ;;
         esac
       fi
@@ -68,58 +82,72 @@
     done
 
     root="$PWD"
-    scope_args=()
-    if [ "$scope_test_packages" = true ]; then
-      mutated_packages="$(
-        (cd "$OLDPWD" && cargo mutants --dir "$root" --workspace --list --json "$@") |
-          jq --compact-output '[.[].package] | unique'
-      )"
-      if [ -n "$mutated_packages" ] && [ "$mutated_packages" != "[]" ]; then
-        mapfile -t test_packages < <(
-          cargo metadata --manifest-path "$root/Cargo.toml" --format-version 1 --no-deps |
-            jq --raw-output --argjson seeds "$mutated_packages" '
-              (
-                .packages
-                | map({
-                    key: .name,
-                    value: [.dependencies[] | select(.path != null) | .name] | unique
-                  })
-                | from_entries
-              ) as $deps
-              | $seeds
-              | until(
-                  . as $cur
-                  | (
-                      [
-                        $deps
-                        | to_entries[]
-                        | select(.value | any(. as $dep | $cur | index($dep)))
-                        | .key
-                      ] + $cur | unique
-                    ) == $cur;
-                  . as $cur
-                  | (
-                      [
-                        $deps
-                        | to_entries[]
-                        | select(.value | any(. as $dep | $cur | index($dep)))
-                        | .key
-                      ] + $cur | unique
-                    )
-                )
-              | .[]
-            '
-        )
-        wait "$!"
-        scope_args=(--test-workspace=false)
-        for package in "''${test_packages[@]}"; do
-          scope_args+=(--test-package "$package")
-        done
-      fi
+    if [ -z "$output_dir" ]; then
+      output_dir="''${CARGO_MUTANTS_OUTPUT:-$root}"
     fi
 
-    ${onTestPostgres ''
-      (cd "$OLDPWD" && cargo mutants --dir "$root" --workspace "''${scope_args[@]}" "$@")
-    ''}
+    reverse_deps() {
+      local outcomes="$output_dir/mutants.out/outcomes.json"
+      if [ ! -f "$outcomes" ]; then
+        return 0
+      fi
+      cargo metadata --manifest-path "$root/Cargo.toml" --no-deps --format-version 1 |
+        jq --raw-output --slurpfile out "$outcomes" '
+          .packages as $pkgs
+          | ([ $pkgs[].name ] | map({ (.): true }) | add) as $ws
+          | (reduce $pkgs[] as $p ({};
+              reduce ($p.dependencies[] | select($ws[.name] and .name != $p.name)) as $d (.;
+                .[$d.name] = ((.[$d.name] // []) + [$p.name] | unique)
+              )
+            )) as $rev
+          | ([ $out[0].outcomes[]
+              | select(.summary == "MissedMutant")
+              | .scenario.Mutant.package
+            ] | unique) as $missed
+          | ([ $missed[] as $m | ($rev[$m] // [])[] ] | unique) as $start
+          | { seen: $start, frontier: $start }
+          | until(.frontier | length == 0;
+              ([ .frontier[] as $u | ($rev[$u] // [])[] ] | unique) - .seen as $next
+              | { seen: ((.seen + $next) | unique), frontier: $next }
+            )
+          | .seen[]
+        '
+    }
+
+    run_mutants() {
+      if [ "$two_pass" = false ]; then
+        (cd "$OLDPWD" && cargo mutants --dir "$root" --workspace "$@")
+        return
+      fi
+
+      local pass1_status=0
+      (
+        cd "$OLDPWD"
+        cargo mutants --dir "$root" --workspace --test-workspace=false "$@"
+      ) || pass1_status=$?
+      if [ "$pass1_status" -ne 2 ]; then
+        return "$pass1_status"
+      fi
+
+      local dependents=()
+      mapfile -t dependents < <(cd "$OLDPWD" && reverse_deps)
+      wait "$!"
+      if [ "''${#dependents[@]}" -eq 0 ]; then
+        return "$pass1_status"
+      fi
+
+      local test_args=()
+      local package
+      for package in "''${dependents[@]}"; do
+        test_args+=(--test-package "$package")
+      done
+      (
+        cd "$OLDPWD"
+        cargo mutants --dir "$root" --workspace --iterate --test-workspace=false \
+          "''${test_args[@]}" "$@"
+      )
+    }
+
+    ${onTestPostgres ''run_mutants "$@"''}
   '';
 }

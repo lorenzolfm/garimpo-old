@@ -83,6 +83,7 @@ members = [
   "handlers",
   "keytext",
   "password",
+  "project_config",
   "runner",
   "scheduler",
   "seal",
@@ -194,6 +195,7 @@ tokio-postgres = { version = "0.7.18", features = ["runtime"], default-features 
 tokio-rustls = { version = "0.26.6", features = ["ring", "tls12"], default-features = false }
 tokio-stream = { version = "0.1.19", default-features = false }
 tokio-util = { version = "0.7.20", default-features = false }
+toml = { version = "0.9.12", features = ["parse", "serde"], default-features = false }
 tonic = { version = "0.14.9", features = ["codegen", "router"], default-features = false }
 tonic-health = { version = "0.14.9", default-features = false }
 tonic-prost = { version = "0.14.9", default-features = false }
