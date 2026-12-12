@@ -58,6 +58,14 @@ pub mod sql_types {
     pub struct ArtifactKind;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "artifact_relative_path"))]
+    pub struct ArtifactRelativePath;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "capacity_unit"))]
+    pub struct CapacityUnit;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "client_address"))]
     pub struct ClientAddress;
 
@@ -512,7 +520,7 @@ diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
     use super::sql_types::ArtifactKind;
-    use super::sql_types::NonEmptyText;
+    use super::sql_types::ArtifactRelativePath;
     use super::sql_types::NonNegativeBigint;
     use super::sql_types::Sha256;
 
@@ -522,7 +530,7 @@ diesel::table! {
         run_id -> Int8,
         target_id -> Nullable<Int8>,
         kind -> ArtifactKind,
-        relative_path -> NonEmptyText,
+        relative_path -> ArtifactRelativePath,
         size_bytes -> NonNegativeBigint,
         sha256 -> Sha256,
         metadata_json -> Jsonb,
@@ -550,7 +558,9 @@ diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
     use super::sql_types::TestKind;
+    use super::sql_types::GitCommit;
     use super::sql_types::RunStatus;
+    use super::sql_types::NonEmptyText;
 
     runs (id) {
         id -> Int8,
@@ -558,9 +568,9 @@ diesel::table! {
         slot_id -> Nullable<Int8>,
         project_id -> Int8,
         kind -> TestKind,
-        commit_sha -> Text,
+        commit_sha -> GitCommit,
         status -> RunStatus,
-        k8s_job_name -> Nullable<Text>,
+        k8s_job_name -> Nullable<NonEmptyText>,
         started_at -> Nullable<Timestamptz>,
         stopping_at -> Nullable<Timestamptz>,
         finished_at -> Nullable<Timestamptz>,
@@ -572,7 +582,7 @@ diesel::table! {
 diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
-    use super::sql_types::ProjectSlug;
+    use super::sql_types::CapacityUnit;
     use super::sql_types::TestKind;
     use super::sql_types::NonEmptyText;
     use super::sql_types::SlotStatus;
@@ -580,7 +590,7 @@ diesel::table! {
     slots (id) {
         id -> Int8,
         public_id -> Uuidv7,
-        capacity_unit -> ProjectSlug,
+        capacity_unit -> CapacityUnit,
         project_id -> Int8,
         kind -> TestKind,
         starts_at -> Timestamptz,
@@ -631,11 +641,9 @@ diesel::joinable!(admin_user_totps -> admin_users (admin_user_id));
 diesel::joinable!(cron_runs -> crons (key));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
 diesel::joinable!(run_artifacts -> runs (run_id));
-diesel::joinable!(run_artifacts -> targets (target_id));
 diesel::joinable!(run_targets -> runs (run_id));
 diesel::joinable!(run_targets -> targets (target_id));
 diesel::joinable!(runs -> projects (project_id));
-diesel::joinable!(runs -> slots (slot_id));
 diesel::joinable!(slots -> admin_users (created_by_admin_user_id));
 diesel::joinable!(slots -> projects (project_id));
 diesel::joinable!(targets -> projects (project_id));

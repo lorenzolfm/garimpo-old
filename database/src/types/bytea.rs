@@ -306,6 +306,8 @@ blind_index_columns! {
 
 pub const SHA256_BYTES: usize = 32;
 
+const _: () = assert!(SHA256_BYTES == 32);
+
 #[derive(
     Debug,
     Clone,
@@ -352,6 +354,16 @@ impl std::fmt::Display for Sha256DigestError {
 }
 
 impl std::error::Error for Sha256DigestError {}
+
+impl TryFrom<&[u8]> for Sha256Digest {
+    type Error = Sha256DigestError;
+
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        let array: [u8; SHA256_BYTES] =
+            bytes.try_into().map_err(|_| Sha256DigestError(bytes.len()))?;
+        Ok(Self(array))
+    }
+}
 
 impl TryFrom<Vec<u8>> for Sha256Digest {
     type Error = Sha256DigestError;
@@ -527,10 +539,17 @@ mod tests {
     fn sha256_digest_takes_32_bytes_and_refuses_other_lengths() {
         let digest = crate::types::bytea::Sha256Digest::from([0xab; 32]);
         assert_eq!(digest.as_bytes(), &[0xab; 32]);
+        assert_eq!(crate::types::bytea::Sha256Digest::try_from([0xab; 32].as_slice()), Ok(digest));
         assert_eq!(crate::types::bytea::Sha256Digest::try_from(vec![0xab; 32]), Ok(digest));
         for count in [0, 1, 31, 33, 64] {
+            let bytes = vec![0; count];
             assert_eq!(
-                crate::types::bytea::Sha256Digest::try_from(vec![0; count]),
+                crate::types::bytea::Sha256Digest::try_from(bytes.as_slice()),
+                Err(crate::types::bytea::Sha256DigestError(count)),
+                "{count}"
+            );
+            assert_eq!(
+                crate::types::bytea::Sha256Digest::try_from(bytes),
                 Err(crate::types::bytea::Sha256DigestError(count)),
                 "{count}"
             );

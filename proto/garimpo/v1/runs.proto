@@ -112,7 +112,7 @@ message GetRunResponse {
 message ListArtifactsRequest {
   string run_public_id = 1;
   optional ArtifactKindChoice kind = 2;
-  optional bool unacknowledged_only = 3;
+  bool unacknowledged_only = 3;
   optional int64 after = 4;
   optional uint32 limit = 5;
 }
@@ -131,8 +131,11 @@ message AcknowledgeCrashResponse {
 }
 
 message WatchRunsRequest {
-  optional string project_public_id = 1;
-  optional string run_public_id = 2;
+  oneof scope {
+    google.protobuf.Empty all = 1;
+    string project_public_id = 2;
+    string run_public_id = 3;
+  }
 }
 
 message WatchRunsResponse {
@@ -164,16 +167,20 @@ message RunTarget {
   string summary_json = 5;
 }
 
+message RunArtifactTarget {
+  string public_id = 1;
+  string name = 2;
+}
+
 message RunArtifact {
   string public_id = 1;
   string run_public_id = 2;
-  optional string target_public_id = 3;
-  optional string target_name = 4;
-  ArtifactKind kind = 5;
-  string relative_path = 6;
-  int64 size_bytes = 7;
-  bytes sha256 = 8;
-  string metadata_json = 9;
-  google.protobuf.Timestamp acknowledged_at = 10;
-  google.protobuf.Timestamp created_at = 11;
+  RunArtifactTarget target = 3;
+  ArtifactKind kind = 4;
+  string relative_path = 5;
+  int64 size_bytes = 6;
+  bytes sha256 = 7;
+  string metadata_json = 8;
+  google.protobuf.Timestamp acknowledged_at = 9;
+  google.protobuf.Timestamp created_at = 10;
 }
