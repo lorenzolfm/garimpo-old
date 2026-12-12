@@ -62,7 +62,7 @@ pub fn plan_tick_with_idle(
                 let candidate_key = (slot.window.starts_at(), slot.window.ends_at(), slot.id);
                 let existing_key =
                     (existing.window.starts_at(), existing.window.ends_at(), existing.id);
-                if candidate_key < existing_key {
+                if candidate_key.cmp(&existing_key) == std::cmp::Ordering::Less {
                     *existing = slot;
                 }
             })
@@ -105,7 +105,7 @@ pub fn plan_tick_with_idle(
                     existing.1.starts_at(),
                     existing.1.ends_at(),
                 );
-                if candidate_key < existing_key {
+                if candidate_key.cmp(&existing_key) == std::cmp::Ordering::Less {
                     *existing = (candidate, trimmed_window);
                 }
             })
@@ -147,7 +147,7 @@ fn index_next_scheduled_slots<'a>(
                 let candidate_key = (slot.window.starts_at(), slot.window.ends_at(), slot.id);
                 let existing_key =
                     (existing.window.starts_at(), existing.window.ends_at(), existing.id);
-                if candidate_key < existing_key {
+                if candidate_key.cmp(&existing_key) == std::cmp::Ordering::Less {
                     *existing = slot;
                 }
             })
@@ -237,12 +237,9 @@ fn trim_idle_window(
 ) -> Option<crate::types::TimeWindow> {
     assert!(candidate.window.contains(now));
 
-    let end = match next_booked {
-        Some(next) if next.window.starts_at() < candidate.window.ends_at() => {
-            next.window.starts_at()
-        },
-        Some(_) | None => candidate.window.ends_at(),
-    };
+    let end = next_booked.map_or(candidate.window.ends_at(), |next| {
+        std::cmp::min(next.window.starts_at(), candidate.window.ends_at())
+    });
     if end <= now {
         return None;
     }

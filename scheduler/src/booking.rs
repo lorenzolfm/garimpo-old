@@ -96,9 +96,7 @@ pub fn peak_occupied_units(
         if is_start {
             let count = active_counts.entry(unit_id).or_insert(0);
             *count += 1;
-            if active_counts.len() > peak {
-                peak = active_counts.len();
-            }
+            peak = std::cmp::max(peak, active_counts.len());
         } else {
             let Some(count) = active_counts.get_mut(unit_id) else {
                 unreachable!("sweep-line end event always follows a matching start event");

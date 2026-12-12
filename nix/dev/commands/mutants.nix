@@ -17,6 +17,7 @@
       localTestPostgres
       pkgs.cargo-mutants
       pkgs.git
+      pkgs.jq
     ];
   text = ''
     refuse() {
@@ -33,6 +34,7 @@
     }
 
     to_nextest=false
+    scope_test_packages=true
     previous=
     for arg in "$@"; do
       refuse_nextest "$arg"
@@ -50,6 +52,11 @@
             value="''${arg#-C}"
             refuse_nextest "''${value#=}"
             ;;
+          -h | --help | --version | --list | --list-files | --emit-schema | --emit-schema=* \
+            | --completions | --completions=* | --Zmutate-file | --Zmutate-file=* \
+            | --test-workspace | --test-workspace=* | --test-package | --test-package=*)
+            scope_test_packages=false
+            ;;
         esac
       fi
       previous="$arg"
@@ -61,6 +68,58 @@
     done
 
     root="$PWD"
-    ${onTestPostgres ''(cd "$OLDPWD" && cargo mutants --dir "$root" --workspace "$@")''}
+    scope_args=()
+    if [ "$scope_test_packages" = true ]; then
+      mutated_packages="$(
+        (cd "$OLDPWD" && cargo mutants --dir "$root" --workspace --list --json "$@") |
+          jq --compact-output '[.[].package] | unique'
+      )"
+      if [ -n "$mutated_packages" ] && [ "$mutated_packages" != "[]" ]; then
+        mapfile -t test_packages < <(
+          cargo metadata --manifest-path "$root/Cargo.toml" --format-version 1 --no-deps |
+            jq --raw-output --argjson seeds "$mutated_packages" '
+              (
+                .packages
+                | map({
+                    key: .name,
+                    value: [.dependencies[] | select(.path != null) | .name] | unique
+                  })
+                | from_entries
+              ) as $deps
+              | $seeds
+              | until(
+                  . as $cur
+                  | (
+                      [
+                        $deps
+                        | to_entries[]
+                        | select(.value | any(. as $dep | $cur | index($dep)))
+                        | .key
+                      ] + $cur | unique
+                    ) == $cur;
+                  . as $cur
+                  | (
+                      [
+                        $deps
+                        | to_entries[]
+                        | select(.value | any(. as $dep | $cur | index($dep)))
+                        | .key
+                      ] + $cur | unique
+                    )
+                )
+              | .[]
+            '
+        )
+        wait "$!"
+        scope_args=(--test-workspace=false)
+        for package in "''${test_packages[@]}"; do
+          scope_args+=(--test-package "$package")
+        done
+      fi
+    fi
+
+    ${onTestPostgres ''
+      (cd "$OLDPWD" && cargo mutants --dir "$root" --workspace "''${scope_args[@]}" "$@")
+    ''}
   '';
 }

@@ -415,10 +415,10 @@ impl TimeWindow {
         if grace_period.is_zero() {
             return self.ends_at;
         }
-        let stop_at = match self.ends_at.checked_sub(grace_period.as_duration()) {
-            Some(candidate) if candidate > self.starts_at => candidate,
-            Some(_) | None => self.starts_at,
-        };
+        let stop_at = self
+            .ends_at
+            .checked_sub(grace_period.as_duration())
+            .map_or(self.starts_at, |candidate| std::cmp::max(candidate, self.starts_at));
         assert!(stop_at >= self.starts_at);
         assert!(stop_at <= self.ends_at);
         stop_at
