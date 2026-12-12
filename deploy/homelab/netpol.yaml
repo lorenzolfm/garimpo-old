@@ -79,6 +79,7 @@ spec:
             matchLabels:
               tailscale.com/parent-resource: tailscale-garimpo
               tailscale.com/parent-resource-ns: default
+              tailscale.com/parent-resource-type: ingress
       ports:
         - protocol: TCP
           port: 3000
@@ -122,3 +123,5 @@ spec:
   policyTypes:
     - Ingress
     - Egress
+  ingress: []
+  egress: []

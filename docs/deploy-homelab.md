@@ -10,24 +10,29 @@ All manifests live under `deploy/homelab/` with zero inline comments (enforced b
 
 - **`storage.yaml`** (`PersistentVolume`, `PersistentVolumeClaim` `garimpo-data`): 20 GiB
   `hostPath` (`/mnt/data/garimpo`, `type: Directory`, `storageClassName: manual`, `Retain`)
-  shared by `garimpo` and runner `Job` pods on `homelab-2`.
-- **`rbac.yaml`** (`ServiceAccount`, `Role`, `RoleBinding` `garimpo`): least-privilege in-cluster
-  API access in `default`: `batch` `jobs` (`create,get,list,watch,delete`) and core `pods`,
-  `pods/log` (`get,list`). Zero access to `secrets` or cluster-wide resources.
+  pre-bound via `claimRef` to `default/garimpo-data` and pinned to `homelab-2` via PV
+  `nodeAffinity` so `garimpo` and all future runner `Job` pods always schedule on `homelab-2`.
+- **`rbac.yaml`** (`ServiceAccount`, `Role`, `RoleBinding` `garimpo`): scoped in-cluster API
+  access in `default`: `batch` `jobs` (`create,get,list,watch,delete`), core `pods` (`get,list`),
+  and core `pods/log` (`get`). No direct RBAC access to `secrets` or cluster-wide resources (see
+  the RBAC trust-boundary note below).
 - **`backend.yaml`** (`Service`, `Deployment` `garimpo`): runs `ghcr.io/lorenzolfm/garimpo:main`
   on `homelab-2` (`strategy: Recreate` for the RWO PVC and boot-time migrations). Exposes
-  `:50051` (gRPC), `:50052` (admin gRPC), and `:8080` (`/healthz`, `/readyz`).
+  `:50051` (gRPC), `:50052` (admin gRPC), and `:8080` (`/healthz`, `/readyz`), with a 90s
+  `startupProbe` covering `MIGRATE_WAIT_SECONDS=60` plus migration and key-check time before
+  `livenessProbe` and `readinessProbe` begin.
 - **`web.yaml`** (`Service`, `Deployment` `garimpo-web`): runs
   `ghcr.io/lorenzolfm/garimpo-web:main` on `homelab-2` (CI publishes amd64 images). Connects to
   `garimpo:50051` and `garimpo:50052`, sets `ORIGIN` for SvelteKit CSRF checks behind TLS
-  termination, mounts a 64 MiB memory `emptyDir` at `/tmp`, and serves `/healthz` on `:3000`.
+  termination, disables `enableServiceLinks`, mounts a 64 MiB memory `emptyDir` at `/tmp`, and
+  serves `/healthz` on `:3000`.
 - **`netpol.yaml`** (`NetworkPolicy` `garimpo-allow`, `garimpo-web-allow`, `garimpo-job-deny`):
   Calico-enforced per-workload policies. `garimpo` accepts `:50051`/`:50052` only from
   `garimpo-web` and egresses only to DNS, `postgres:5432`, and the control-plane apiserver
   (`10.0.1.4/32:6443`, POST-DNAT). `garimpo-web` accepts `:3000` only from its own Tailscale
-  proxy pod (`tailscale-garimpo`) and egresses only to DNS and `garimpo`. `garimpo-job-deny`
-  selects `app.kubernetes.io/managed-by: garimpo` with empty `ingress` and `egress` rules (zero
-  network access).
+  Ingress proxy pod (`tailscale-garimpo`) and egresses only to DNS and `garimpo`.
+  `garimpo-job-deny` selects `app.kubernetes.io/managed-by: garimpo` with explicit empty `ingress`
+  and `egress` rules (zero network access).
 - **`ingress.yaml`** (`Ingress` `tailscale-garimpo`): private Tailscale Ingress
   (`ingressClassName: tailscale`, no Funnel) exposing `garimpo-web:3000` at
   `https://garimpo.tail174781.ts.net`.
@@ -40,9 +45,17 @@ All manifests live under `deploy/homelab/` with zero inline comments (enforced b
 - **Container hardening:** Both workloads run with `runAsNonRoot: true`, `runAsUser: 65532`,
   `runAsGroup: 65532`, `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`,
   `capabilities: { drop: [ALL] }`, and `seccompProfile: { type: RuntimeDefault }`.
-- **ServiceAccount tokens:** `garimpo-web` sets `automountServiceAccountToken: false`. The
-  `garimpo` `ServiceAccount` also defaults `automountServiceAccountToken: false`, and only
-  `Deployment/garimpo` opts in (`automountServiceAccountToken: true`) to drive `batch/v1` Jobs.
+- **ServiceAccount tokens and RBAC trust boundary:** `garimpo-web` sets
+  `automountServiceAccountToken: false`. The `garimpo` `ServiceAccount` also defaults
+  `automountServiceAccountToken: false`, and only `Deployment/garimpo` opts in
+  (`automountServiceAccountToken: true`) to drive `batch/v1` Jobs. Because Kubernetes RBAC cannot
+  constrain `Job` pod templates or scope `pods/log` by label selector, `batch/jobs: create` plus
+  `pods/log: get` in `default` is namespace-wide: a compromised `garimpo` pod could create a `Job`
+  mounting other `default`-namespace Secrets or PVCs, omit `app.kubernetes.io/managed-by: garimpo`
+  to bypass `garimpo-job-deny`, or read sibling pod logs. Mitigate this at the cluster layer by
+  enforcing Pod Security Standards (`restricted`) on `default` and, when hardening further,
+  isolating runner `Job`s in a dedicated namespace or gating `batch/v1` `Job` pod templates with a
+  `ValidatingAdmissionPolicy`.
 - **Image environment defaults:** `ghcr.io/lorenzolfm/garimpo:main` bakes `SERVICE_VERSION` from
   the commit revision; `backend.yaml` intentionally leaves `SERVICE_VERSION` unset so the image
   value passes through unchanged. `backend.yaml` explicitly sets `GRPC_SOCKET`, `REST_SOCKET`,
@@ -54,7 +67,8 @@ All manifests live under `deploy/homelab/` with zero inline comments (enforced b
   (`10.96.0.1:443`) DNATs to the control-plane node LAN IP (`homelab-2`, `10.0.1.4:6443`) before
   Calico evaluates egress. Update the `10.0.1.4/32` `ipBlock` in `deploy/homelab/netpol.yaml` if
   the control plane moves to another node.
-- **Postgres connection budget:** `garimpo` verifies on boot that Postgres allows at least 61
+- **Postgres version and connection budget:** `garimpo` requires PostgreSQL 17+ (sessions set
+  `transaction_timeout = '10s'`) and verifies on boot that Postgres allows at least 61
   non-superuser connections (`CONNECTIONS_REQUIRED = 61`). The shared Postgres default
   (`max_connections = 100`, 3 reserved for superuser) provides 97 usable connections. Verify
   headroom if adding more tenants to the shared instance.
@@ -89,15 +103,15 @@ Create the dedicated `garimpo` role and database on the shared `postgres` instan
 unix-socket superuser session (matches `pg_hba.conf`'s `host sameuser all all scram-sha-256`):
 
 ```sh
-kubectl exec -i deploy/postgres -c postgres -- \
+kubectl exec -i deploy/postgres -n default -c postgres -- \
   psql -U postgres -v ON_ERROR_STOP=1 <<SQL
 DO \$\$
 BEGIN
   IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'garimpo') THEN
     CREATE ROLE garimpo LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
-      NOREPLICATION NOBYPASSRLS PASSWORD '${GARIMPO_DB_PASS}';
+      NOREPLICATION NOBYPASSRLS PASSWORD '${GARIMPO_DB_PASS:?set GARIMPO_DB_PASS above}';
   ELSE
-    ALTER ROLE garimpo WITH PASSWORD '${GARIMPO_DB_PASS}';
+    ALTER ROLE garimpo WITH PASSWORD '${GARIMPO_DB_PASS:?set GARIMPO_DB_PASS above}';
   END IF;
 END
 \$\$;
@@ -126,30 +140,27 @@ Postgres and so runner job pods cannot resolve cluster DNS:
 be distinct 32-byte padded standard base64 strings, and requires `BLIND_INDEX_KEY` to be a
 single-line 64-byte padded standard base64 string.
 
-Generate fresh keys in memory and pipe straight to `kubeseal --scope strict` so plaintext keys
-never touch disk:
+Generate fresh keys in memory and pipe via stdin (`--from-env-file=/dev/stdin`) straight to
+`kubeseal --scope strict` so plaintext keys never touch disk or appear in process command-line
+arguments:
 
 ```sh
-DATABASE_URL="postgres://garimpo:${GARIMPO_DB_PASS}@postgres:5432/garimpo"
-CIPHER_KEY_SENSITIVE="$(openssl rand -base64 32)"
-CIPHER_KEY_REGULAR="$(openssl rand -base64 32)"
-CIPHER_KEY_TOTP="$(openssl rand -base64 32)"
-CIPHER_KEY_ADMIN_LOG="$(openssl rand -base64 32)"
-BLIND_INDEX_KEY="$(openssl rand -base64 64 | tr -d '\n')"
+DATABASE_URL="postgres://garimpo:${GARIMPO_DB_PASS:?run Step 2 first}@postgres:5432/garimpo"
 
 kubectl create secret generic garimpo-secrets \
   --namespace default \
-  --from-literal="DATABASE_URL=${DATABASE_URL}" \
-  --from-literal="CIPHER_KEY_SENSITIVE=${CIPHER_KEY_SENSITIVE}" \
-  --from-literal="CIPHER_KEY_REGULAR=${CIPHER_KEY_REGULAR}" \
-  --from-literal="CIPHER_KEY_TOTP=${CIPHER_KEY_TOTP}" \
-  --from-literal="CIPHER_KEY_ADMIN_LOG=${CIPHER_KEY_ADMIN_LOG}" \
-  --from-literal="BLIND_INDEX_KEY=${BLIND_INDEX_KEY}" \
-  --dry-run=client -o yaml \
+  --from-env-file=/dev/stdin \
+  --dry-run=client -o yaml <<EOF \
   | kubeseal --scope strict --format yaml > garimpo-secrets.sealedsecret.yaml
+DATABASE_URL=${DATABASE_URL}
+CIPHER_KEY_SENSITIVE=$(openssl rand -base64 32)
+CIPHER_KEY_REGULAR=$(openssl rand -base64 32)
+CIPHER_KEY_TOTP=$(openssl rand -base64 32)
+CIPHER_KEY_ADMIN_LOG=$(openssl rand -base64 32)
+BLIND_INDEX_KEY=$(openssl rand -base64 64 | tr -d '\n')
+EOF
 
-unset GARIMPO_DB_PASS DATABASE_URL CIPHER_KEY_SENSITIVE \
-  CIPHER_KEY_REGULAR CIPHER_KEY_TOTP CIPHER_KEY_ADMIN_LOG BLIND_INDEX_KEY
+unset GARIMPO_DB_PASS DATABASE_URL
 ```
 
 Apply the `SealedSecret` and verify the controller unsealed it into `Secret/garimpo-secrets`:
@@ -206,7 +217,7 @@ printf '%s\n' 'admin@example.com' \
 Save the generated `password:` printed to stdout. Because this is the first admin in an empty
 database, `garimpo` automatically grants `/garimpo.admin.v1.AdminService/GrantPermission`.
 
-## Step 6: Verify Probes and Tailscale UI Login
+## Step 6: Verify Probes and Tailscale UI Connectivity
 
 Check the backend `/healthz` (`204 No Content`) and `/readyz` (`200 OK`) probes:
 
@@ -233,7 +244,10 @@ Confirm the Tailscale Ingress provisioned its tailnet address and proxy pod:
 
 ```sh
 kubectl get ingress tailscale-garimpo -n default
-kubectl get pods -n tailscale -l tailscale.com/parent-resource=tailscale-garimpo
+SELECTOR="tailscale.com/parent-resource=tailscale-garimpo"
+SELECTOR="${SELECTOR},tailscale.com/parent-resource-ns=default"
+SELECTOR="${SELECTOR},tailscale.com/parent-resource-type=ingress"
+kubectl get pods -n tailscale -l "$SELECTOR"
 ```
 
 From any device on the tailnet, verify HTTPS health and open the UI:
@@ -242,8 +256,10 @@ From any device on the tailnet, verify HTTPS health and open the UI:
 curl -i https://garimpo.tail174781.ts.net/healthz
 ```
 
-Open `https://garimpo.tail174781.ts.net` in your browser and sign in using the email and
-password from Step 5.
+Open `https://garimpo.tail174781.ts.net` in your browser and confirm the control-plane overview
+loads with the green `gRPC: pong` status badge (proving end-to-end Tailscale Ingress,
+`garimpo-web`, `garimpo:50051`, and `NetworkPolicy` connectivity). Save the admin email and
+password from Step 5 for `AdminService` (`:50052`) and the upcoming web sign-in UI.
 
 ## Operational Commands
 
