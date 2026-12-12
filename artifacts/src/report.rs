@@ -9,8 +9,11 @@ pub const SHA256_PREFIX_LEN: usize = 12;
 
 const DNS_LABEL_MAX_LEN: usize = 63;
 const HEX_DUMP_ROW_BYTES: usize = 16;
+const HEX_DUMP_GROUP_BYTES: usize = 8;
+const HEX_DUMP_LINE_BYTES: usize = 80;
 const BYTE_LITERAL_LINE_MAX: usize = 64;
 
+const _: () = assert!(usize::BITS <= u64::BITS);
 const _: () = assert!(DEFAULT_PREVIEW_BYTES_MAX > 0);
 const _: () = assert!(DEFAULT_PREVIEW_BYTES_MAX <= PREVIEW_BYTES_HARD_MAX);
 const _: () = assert!(DEFAULT_INLINE_TEST_BYTES_MAX > 0);
@@ -19,6 +22,7 @@ const _: () = assert!(PREVIEW_BYTES_HARD_MAX <= CRASH_PAYLOAD_BYTES_MAX);
 const _: () = assert!(ERROR_SUMMARY_BYTES_MAX > 0);
 const _: () = assert!(REPO_URL_MAX_LEN > "https://".len());
 const _: () = assert!(COMMIT_SHA_HEX_LEN == 40);
+const _: () = assert!(HEX_DUMP_GROUP_BYTES * 2 == HEX_DUMP_ROW_BYTES);
 const _: () = assert!(BYTE_LITERAL_LINE_MAX >= 4);
 const _: () = assert!(SHA256_PREFIX_LEN > 0);
 const _: () = assert!(SHA256_PREFIX_LEN <= crate::layout::SHA256_HEX_LEN);
@@ -29,6 +33,7 @@ pub enum ReportError {
     InvalidRepoUrl,
     InvalidCommitSha,
     InvalidTarget,
+    InvalidCrashPath,
     DigestMismatch { expected: crate::layout::Sha256Hex, actual: crate::layout::Sha256Hex },
     ErrorSummaryTooLong { len: usize, max: usize },
     PayloadTooLarge { len: usize, max: usize },
@@ -46,6 +51,8 @@ impl std::fmt::Display for ReportError {
                 write!(formatter, "commit SHA must be exactly {COMMIT_SHA_HEX_LEN} hex characters")
             },
             Self::InvalidTarget => formatter.write_str("invalid fuzz target name"),
+            Self::InvalidCrashPath => formatter
+                .write_str("crash path must not contain unsafe control or directional characters"),
             Self::DigestMismatch { expected, actual } => write!(
                 formatter,
                 "crash payload SHA-256 mismatch: expected {expected}, got {actual}"
@@ -65,6 +72,47 @@ impl std::fmt::Display for ReportError {
 }
 
 impl std::error::Error for ReportError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(transparent)]
+pub struct PreviewByteLimit(usize);
+
+impl PreviewByteLimit {
+    pub const DEFAULT_PREVIEW: Self = Self(DEFAULT_PREVIEW_BYTES_MAX);
+    pub const DEFAULT_INLINE_TEST: Self = Self(DEFAULT_INLINE_TEST_BYTES_MAX);
+    pub const MAX: Self = Self(PREVIEW_BYTES_HARD_MAX);
+
+    pub const fn new(bytes: usize) -> Result<Self, ReportError> {
+        if bytes == 0 || bytes > PREVIEW_BYTES_HARD_MAX {
+            return Err(ReportError::InvalidPreviewLimit {
+                limit: bytes,
+                min: 1,
+                max: PREVIEW_BYTES_HARD_MAX,
+            });
+        }
+        Ok(Self(bytes))
+    }
+
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PreviewByteLimit {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = <u64 as serde::Deserialize>::deserialize(deserializer)?;
+        let Ok(bytes) = usize::try_from(raw) else {
+            return Err(serde::de::Error::custom(format!(
+                "preview byte limit {raw} exceeds maximum of {PREVIEW_BYTES_HARD_MAX} bytes"
+            )));
+        };
+        Self::new(bytes).map_err(serde::de::Error::custom)
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct CrashReportParams<'p, 'b> {
@@ -115,6 +163,9 @@ impl<'a> CrashReportInput<'a> {
         {
             return Err(ReportError::InvalidTarget);
         }
+        if params.crash_path.as_str().chars().any(is_unsafe_control_char) {
+            return Err(ReportError::InvalidCrashPath);
+        }
         if params.crash_bytes.len() > CRASH_PAYLOAD_BYTES_MAX {
             return Err(ReportError::PayloadTooLarge {
                 len: params.crash_bytes.len(),
@@ -143,6 +194,9 @@ impl<'a> CrashReportInput<'a> {
 
         let commit_sha = params.commit_sha.to_ascii_lowercase();
         assert_eq!(commit_sha.len(), COMMIT_SHA_HEX_LEN);
+        assert!(params.crash_bytes.len() <= CRASH_PAYLOAD_BYTES_MAX);
+        assert!(!params.target.ends_with('-'));
+        assert!(!params.crash_path.as_str().chars().any(is_unsafe_control_char));
 
         Ok(Self {
             project_slug: params.project_slug.to_owned(),
@@ -174,11 +228,22 @@ impl<'a> CrashReportInput<'a> {
 
     #[must_use]
     pub fn commit_url(&self) -> String {
+        assert!(self.repo_url.starts_with("https://"));
+        assert_eq!(self.commit_sha.len(), COMMIT_SHA_HEX_LEN);
         let base = match self.repo_url.strip_suffix(".git") {
-            Some(stripped) if !stripped.ends_with('/') => stripped,
+            Some(stripped)
+                if !stripped.ends_with('/')
+                    && !stripped.ends_with("/.")
+                    && !stripped.ends_with("/..") =>
+            {
+                stripped
+            },
             _ => &self.repo_url,
         };
-        format!("{base}/commit/{}", self.commit_sha)
+        assert!(!base.ends_with('/'));
+        let url = format!("{base}/commit/{}", self.commit_sha);
+        assert!(url.ends_with(&self.commit_sha));
+        url
     }
 
     #[must_use]
@@ -213,40 +278,114 @@ impl<'a> CrashReportInput<'a> {
 
     #[must_use]
     pub fn dedup_key(&self) -> String {
-        format!("{}-{}-{}", self.target, self.kind.as_str(), self.sha256)
+        assert_ne!(self.target, "");
+        assert!(!self.target.ends_with('-'));
+        let key = format!("{}-{}-{}", self.target, self.kind.as_str(), self.sha256);
+        assert!(key.ends_with(self.sha256.as_str()));
+        key
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PayloadPreview {
-    pub total_bytes: usize,
-    pub shown_bytes: usize,
-    pub truncated: bool,
-    pub hex_dump: String,
-    pub base64: String,
+    total_bytes: u64,
+    shown_bytes: u64,
+    hex_dump: String,
+    base64: String,
 }
 
 impl PayloadPreview {
+    fn from_parts(
+        total_bytes: u64,
+        shown_bytes: u64,
+        hex_dump: String,
+        base64: String,
+    ) -> Result<Self, &'static str> {
+        if shown_bytes > total_bytes {
+            return Err("shown_bytes must not exceed total_bytes");
+        }
+        if shown_bytes > usize_to_u64(PREVIEW_BYTES_HARD_MAX) {
+            return Err("shown_bytes exceeds PREVIEW_BYTES_HARD_MAX");
+        }
+        if total_bytes == 0 {
+            if !hex_dump.is_empty() || !base64.is_empty() {
+                return Err("empty payload preview must have empty hex_dump and base64");
+            }
+        } else {
+            if shown_bytes == 0 {
+                return Err("non-empty payload preview must show at least 1 byte");
+            }
+            if hex_dump.is_empty() {
+                return Err("non-empty payload preview must have non-empty hex_dump");
+            }
+            let Ok(shown_len) = usize::try_from(shown_bytes) else {
+                unreachable!("shown_bytes is bounded by PREVIEW_BYTES_HARD_MAX");
+            };
+            if !is_valid_base64_for_len(&base64, shown_len) {
+                return Err("payload preview base64 does not match shown_bytes");
+            }
+        }
+        assert!(shown_bytes <= total_bytes);
+        assert!(shown_bytes <= usize_to_u64(PREVIEW_BYTES_HARD_MAX));
+        Ok(Self { total_bytes, shown_bytes, hex_dump, base64 })
+    }
+
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    #[must_use]
+    pub const fn shown_bytes(&self) -> u64 {
+        self.shown_bytes
+    }
+
+    #[must_use]
+    pub const fn is_truncated(&self) -> bool {
+        self.shown_bytes < self.total_bytes
+    }
+
+    #[must_use]
+    pub fn hex_dump(&self) -> &str {
+        &self.hex_dump
+    }
+
+    #[must_use]
+    pub fn base64(&self) -> &str {
+        &self.base64
+    }
+
     #[must_use]
     pub fn summary(&self) -> String {
-        if self.total_bytes == 0 {
-            return "0 bytes (empty)".to_owned();
-        }
-        if self.truncated {
-            return format!(
-                "showing first {} of {} bytes (truncated)",
-                self.shown_bytes, self.total_bytes
-            );
-        }
-        format!("{} bytes (complete)", self.total_bytes)
+        format_payload_summary(self.total_bytes, self.shown_bytes)
     }
 }
 
-pub fn format_payload_preview(
-    bytes: &[u8],
-    max_bytes: usize,
-) -> Result<PayloadPreview, ReportError> {
-    validate_preview_limit(max_bytes)?;
+impl<'de> serde::Deserialize<'de> for PayloadPreview {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        struct RawPayloadPreview {
+            total_bytes: u64,
+            shown_bytes: u64,
+            hex_dump: String,
+            base64: String,
+        }
+
+        let raw = <RawPayloadPreview as serde::Deserialize>::deserialize(deserializer)?;
+        Self::from_parts(raw.total_bytes, raw.shown_bytes, raw.hex_dump, raw.base64)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+#[must_use]
+pub fn format_payload_preview(bytes: &[u8], limit: PreviewByteLimit) -> PayloadPreview {
+    let max_bytes = limit.get();
+    assert!(max_bytes >= 1);
+    assert!(max_bytes <= PREVIEW_BYTES_HARD_MAX);
+
     let total_bytes = bytes.len();
     let shown_bytes = total_bytes.min(max_bytes);
     let truncated = total_bytes > shown_bytes;
@@ -258,16 +397,48 @@ pub fn format_payload_preview(
     assert!(shown_bytes <= max_bytes);
     assert_eq!(truncated, total_bytes > shown_bytes);
 
-    Ok(PayloadPreview { total_bytes, shown_bytes, truncated, hex_dump, base64 })
+    let Ok(preview) = PayloadPreview::from_parts(
+        usize_to_u64(total_bytes),
+        usize_to_u64(shown_bytes),
+        hex_dump,
+        base64,
+    ) else {
+        unreachable!("format_payload_preview satisfies PayloadPreview invariants");
+    };
+    preview
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ReproducerCommand {
-    pub run_command: String,
-    pub inline_script: Option<String>,
+    run_command: String,
+    inline_script: Option<String>,
 }
 
 impl ReproducerCommand {
+    fn from_parts(
+        run_command: String,
+        inline_script: Option<String>,
+    ) -> Result<Self, &'static str> {
+        if run_command.is_empty() {
+            return Err("reproducer run_command must not be empty");
+        }
+        if inline_script.as_deref().is_some_and(str::is_empty) {
+            return Err("reproducer inline_script must not be empty");
+        }
+        assert_ne!(run_command, "");
+        Ok(Self { run_command, inline_script })
+    }
+
+    #[must_use]
+    pub fn run_command(&self) -> &str {
+        &self.run_command
+    }
+
+    #[must_use]
+    pub fn inline_script(&self) -> Option<&str> {
+        self.inline_script.as_deref()
+    }
+
     #[must_use]
     pub fn preferred(&self) -> &str {
         match &self.inline_script {
@@ -277,32 +448,62 @@ impl ReproducerCommand {
     }
 }
 
-#[must_use]
-pub fn format_reproducer_command(input: &CrashReportInput<'_>) -> ReproducerCommand {
-    let Ok(command) = format_reproducer_command_with_limit(input, DEFAULT_PREVIEW_BYTES_MAX) else {
-        unreachable!("DEFAULT_PREVIEW_BYTES_MAX is within valid bounds");
-    };
-    command
+impl<'de> serde::Deserialize<'de> for ReproducerCommand {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        struct RawReproducerCommand {
+            run_command: String,
+            inline_script: Option<String>,
+        }
+
+        let raw = <RawReproducerCommand as serde::Deserialize>::deserialize(deserializer)?;
+        Self::from_parts(raw.run_command, raw.inline_script).map_err(serde::de::Error::custom)
+    }
 }
 
+#[must_use]
+pub fn format_reproducer_command(input: &CrashReportInput<'_>) -> ReproducerCommand {
+    format_reproducer_command_with_limit(input, PreviewByteLimit::DEFAULT_PREVIEW)
+}
+
+#[must_use]
 pub fn format_reproducer_command_with_limit(
     input: &CrashReportInput<'_>,
-    max_inline_bytes: usize,
-) -> Result<ReproducerCommand, ReportError> {
-    validate_preview_limit(max_inline_bytes)?;
+    limit: PreviewByteLimit,
+) -> ReproducerCommand {
+    let max_inline_bytes = limit.get();
+    assert!(max_inline_bytes >= 1);
+    assert!(max_inline_bytes <= PREVIEW_BYTES_HARD_MAX);
+    let encoded =
+        (input.crash_bytes().len() <= max_inline_bytes).then(|| encode_base64(input.crash_bytes()));
+    build_reproducer_command(input, encoded.as_deref())
+}
+
+fn build_reproducer_command(
+    input: &CrashReportInput<'_>,
+    inline_base64: Option<&str>,
+) -> ReproducerCommand {
+    assert!(!input.target().starts_with('-'));
+
     let quoted_target = posix_single_quote(input.target());
     let crash_file = reproducer_crash_file(input.crash_path());
     let quoted_file = posix_single_quote(&crash_file);
     let run_command = format!("cargo fuzz run {quoted_target} {quoted_file}");
 
-    let inline_script = if input.crash_bytes().len() <= max_inline_bytes {
-        let encoded = encode_base64(input.crash_bytes());
-        Some(format!("printf '%s' '{encoded}' | base64 -d > {quoted_file} && {run_command}"))
-    } else {
-        None
-    };
+    let inline_script = inline_base64.map(|encoded| {
+        assert!(!encoded.contains('\''));
+        format!("printf '%s' '{encoded}' | base64 -d > {quoted_file} && {run_command}")
+    });
 
-    Ok(ReproducerCommand { run_command, inline_script })
+    assert_eq!(inline_script.is_some(), inline_base64.is_some());
+
+    let Ok(command) = ReproducerCommand::from_parts(run_command, inline_script) else {
+        unreachable!("build_reproducer_command produces non-empty commands");
+    };
+    command
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -314,26 +515,33 @@ pub struct RenderedIssue {
 
 #[must_use]
 pub fn render_github_issue(input: &CrashReportInput<'_>) -> RenderedIssue {
-    let Ok(issue) = render_github_issue_with_limit(input, DEFAULT_PREVIEW_BYTES_MAX) else {
-        unreachable!("DEFAULT_PREVIEW_BYTES_MAX is within valid bounds");
-    };
-    issue
+    render_github_issue_with_limit(input, PreviewByteLimit::DEFAULT_PREVIEW)
 }
 
+#[must_use]
 pub fn render_github_issue_with_limit(
     input: &CrashReportInput<'_>,
-    max_payload_bytes: usize,
-) -> Result<RenderedIssue, ReportError> {
-    let preview = format_payload_preview(input.crash_bytes(), max_payload_bytes)?;
-    let reproducer = format_reproducer_command_with_limit(input, max_payload_bytes)?;
+    limit: PreviewByteLimit,
+) -> RenderedIssue {
+    let max_payload_bytes = limit.get();
+    assert!(max_payload_bytes >= 1);
+    assert!(max_payload_bytes <= PREVIEW_BYTES_HARD_MAX);
+
+    let total_bytes = input.crash_bytes().len();
+    let shown_bytes = total_bytes.min(max_payload_bytes);
+    let base64_payload = encode_base64(&input.crash_bytes()[..shown_bytes]);
+    let inline_base64 = (total_bytes <= max_payload_bytes).then_some(base64_payload.as_str());
+    let reproducer = build_reproducer_command(input, inline_base64);
     let dedup_key = input.dedup_key();
     let sha_prefix = &input.sha256().as_str()[..SHA256_PREFIX_LEN];
     let title = format!("fuzz({}): {} ({sha_prefix})", input.target(), input.kind().as_str());
 
     let commit_url = input.commit_url();
     let artifact_code = format_inline_code(input.crash_path().as_str());
+    let payload_summary =
+        format_payload_summary(usize_to_u64(total_bytes), usize_to_u64(shown_bytes));
 
-    let mut body = String::new();
+    let mut body = String::with_capacity(base64_payload.len().saturating_add(512));
     body.push_str("## Fuzz Crash Report\n\n");
     fmt_into(&mut body, format_args!("- **Project:** `{}`\n", input.project_slug()));
     fmt_into(&mut body, format_args!("- **Target:** `{}`\n", input.target()));
@@ -341,7 +549,7 @@ pub fn render_github_issue_with_limit(
     fmt_into(&mut body, format_args!("- **Commit:** [`{}`]({commit_url})\n", input.commit_sha()));
     fmt_into(&mut body, format_args!("- **SHA-256:** `{}`\n", input.sha256()));
     fmt_into(&mut body, format_args!("- **Artifact:** {artifact_code}\n"));
-    fmt_into(&mut body, format_args!("- **Size:** {} bytes\n", preview.total_bytes));
+    fmt_into(&mut body, format_args!("- **Size:** {total_bytes} bytes\n"));
     fmt_into(&mut body, format_args!("- **Dedup key:** `{dedup_key}`\n"));
 
     if let Some(summary) = input.error_summary() {
@@ -351,7 +559,7 @@ pub fn render_github_issue_with_limit(
     }
 
     body.push_str("\n### Reproducer\n\n");
-    if reproducer.inline_script.is_none() {
+    if reproducer.inline_script().is_none() {
         fmt_into(
             &mut body,
             format_args!(
@@ -363,13 +571,18 @@ pub fn render_github_issue_with_limit(
     push_fenced_code_block(&mut body, "sh", reproducer.preferred());
 
     body.push_str("\n### Payload (Base64)\n\n");
-    fmt_into(&mut body, format_args!("{}\n", preview.summary()));
-    if !preview.base64.is_empty() {
+    fmt_into(&mut body, format_args!("{payload_summary}\n"));
+    if !base64_payload.is_empty() {
         body.push('\n');
-        push_fenced_code_block(&mut body, "text", &preview.base64);
+        push_fenced_code_block(&mut body, "text", &base64_payload);
     }
 
-    Ok(RenderedIssue { title, body, dedup_key })
+    assert_ne!(title, "");
+    assert!(!title.contains('\n'));
+    assert!(body.ends_with('\n'));
+    assert_ne!(dedup_key, "");
+
+    RenderedIssue { title, body, dedup_key }
 }
 
 #[must_use]
@@ -389,21 +602,21 @@ pub fn regression_test_name(input: &CrashReportInput<'_>) -> String {
 
 #[must_use]
 pub fn render_regression_test(input: &CrashReportInput<'_>) -> String {
-    let Ok(snippet) = render_regression_test_with_limit(input, DEFAULT_INLINE_TEST_BYTES_MAX)
-    else {
-        unreachable!("DEFAULT_INLINE_TEST_BYTES_MAX is within valid bounds");
-    };
-    snippet
+    render_regression_test_with_limit(input, PreviewByteLimit::DEFAULT_INLINE_TEST)
 }
 
+#[must_use]
 pub fn render_regression_test_with_limit(
     input: &CrashReportInput<'_>,
-    max_inline_bytes: usize,
-) -> Result<String, ReportError> {
-    validate_preview_limit(max_inline_bytes)?;
+    limit: PreviewByteLimit,
+) -> String {
+    let max_inline_bytes = limit.get();
+    assert!(max_inline_bytes >= 1);
+    assert!(max_inline_bytes <= PREVIEW_BYTES_HARD_MAX);
+
     let fn_name = regression_test_name(input);
     let target_call = target_call_ident(input.target());
-    let mut out = String::new();
+    let mut out = String::with_capacity(128);
     out.push_str("#[test]\n");
     fmt_into(&mut out, format_args!("fn {fn_name}() {{\n"));
 
@@ -420,7 +633,10 @@ pub fn render_regression_test_with_limit(
 
     fmt_into(&mut out, format_args!("    {target_call}(input);\n"));
     out.push_str("}\n");
-    Ok(out)
+
+    assert!(out.starts_with("#[test]\nfn "));
+    assert!(out.ends_with("}\n"));
+    out
 }
 
 #[must_use]
@@ -435,18 +651,43 @@ pub fn posix_single_quote(value: &str) -> String {
         }
     }
     out.push('\'');
+    assert!(out.starts_with('\''));
+    assert!(out.ends_with('\''));
+    assert!(out.len() >= value.len().saturating_add(2));
     out
 }
 
-fn validate_preview_limit(limit: usize) -> Result<(), ReportError> {
-    if limit == 0 || limit > PREVIEW_BYTES_HARD_MAX {
-        return Err(ReportError::InvalidPreviewLimit {
-            limit,
-            min: 1,
-            max: PREVIEW_BYTES_HARD_MAX,
-        });
+fn format_payload_summary(total_bytes: u64, shown_bytes: u64) -> String {
+    assert!(shown_bytes <= total_bytes);
+    assert!(shown_bytes <= usize_to_u64(PREVIEW_BYTES_HARD_MAX));
+    if total_bytes == 0 {
+        return "0 bytes (empty)".to_owned();
     }
-    Ok(())
+    if shown_bytes < total_bytes {
+        return format!("showing first {shown_bytes} of {total_bytes} bytes (truncated)");
+    }
+    format!("{total_bytes} bytes (complete)")
+}
+
+fn is_valid_base64_for_len(encoded: &str, byte_len: usize) -> bool {
+    let expected_len = byte_len.div_ceil(3).saturating_mul(4);
+    if encoded.len() != expected_len {
+        return false;
+    }
+    let bytes = encoded.as_bytes();
+    let expected_padding = (3 - (byte_len % 3)) % 3;
+    let payload_end = bytes.len() - expected_padding;
+    bytes[..payload_end]
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'+' || *byte == b'/')
+        && bytes[payload_end..].iter().all(|byte| *byte == b'=')
+}
+
+fn usize_to_u64(value: usize) -> u64 {
+    let Ok(converted) = u64::try_from(value) else {
+        unreachable!("usize fits in u64 on supported targets");
+    };
+    converted
 }
 
 fn fmt_into(out: &mut String, args: std::fmt::Arguments<'_>) {
@@ -457,11 +698,17 @@ fn fmt_into(out: &mut String, args: std::fmt::Arguments<'_>) {
 
 fn reproducer_crash_file(path: &crate::layout::RelativePath) -> String {
     let file_name = path.file_name();
-    if file_name.starts_with('-') { format!("./{file_name}") } else { file_name.to_owned() }
+    assert!(!file_name.chars().any(is_unsafe_control_char));
+    let safe_name =
+        if file_name.starts_with('-') { format!("./{file_name}") } else { file_name.to_owned() };
+    assert_ne!(safe_name, "");
+    assert!(!safe_name.starts_with('-'));
+    safe_name
 }
 
 fn encode_base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    assert!(bytes.len() <= PREVIEW_BYTES_HARD_MAX);
     let output_len = bytes.len().div_ceil(3).saturating_mul(4);
     let mut out = String::with_capacity(output_len);
     for chunk in bytes.chunks(3) {
@@ -490,24 +737,29 @@ fn encode_base64(bytes: &[u8]) -> String {
         }
     }
     assert_eq!(out.len(), output_len);
+    assert!(out.len().is_multiple_of(4));
     out
 }
 
 fn format_hex_dump(shown: &[u8], total_bytes: usize, truncated: bool) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
+    assert!(shown.len() <= PREVIEW_BYTES_HARD_MAX);
+    assert!(shown.len() <= total_bytes);
+    assert_eq!(truncated, total_bytes > shown.len());
     if shown.is_empty() {
+        assert!(!truncated);
         return String::new();
     }
-    let mut out = String::new();
     let row_count = shown.len().div_ceil(HEX_DUMP_ROW_BYTES);
-    for (row_idx, chunk) in shown.chunks(HEX_DUMP_ROW_BYTES).enumerate() {
-        let offset = row_idx.saturating_mul(HEX_DUMP_ROW_BYTES);
+    let mut out = String::with_capacity(row_count.saturating_mul(HEX_DUMP_LINE_BYTES));
+    for (row_index, chunk) in shown.chunks(HEX_DUMP_ROW_BYTES).enumerate() {
+        let offset = row_index.saturating_mul(HEX_DUMP_ROW_BYTES);
         fmt_into(&mut out, format_args!("{offset:08x}: "));
-        for col in 0..HEX_DUMP_ROW_BYTES {
-            if col == 8 {
+        for column_index in 0..HEX_DUMP_ROW_BYTES {
+            if column_index == HEX_DUMP_GROUP_BYTES {
                 out.push(' ');
             }
-            if let Some(&byte) = chunk.get(col) {
+            if let Some(&byte) = chunk.get(column_index) {
                 out.push(char::from(HEX[usize::from(byte >> 4)]));
                 out.push(char::from(HEX[usize::from(byte & 0x0f)]));
                 out.push(' ');
@@ -524,7 +776,7 @@ fn format_hex_dump(shown: &[u8], total_bytes: usize, truncated: bool) -> String 
             }
         }
         out.push('|');
-        if row_idx + 1 < row_count || truncated {
+        if row_index + 1 < row_count || truncated {
             out.push('\n');
         }
     }
@@ -534,10 +786,12 @@ fn format_hex_dump(shown: &[u8], total_bytes: usize, truncated: bool) -> String 
             format_args!("... (truncated: showing {} of {total_bytes} bytes)", shown.len()),
         );
     }
+    assert_ne!(out, "");
     out
 }
 
 fn sanitize_excerpt(raw: &str) -> String {
+    assert!(raw.len() <= ERROR_SUMMARY_BYTES_MAX);
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -560,6 +814,7 @@ fn sanitize_excerpt(raw: &str) -> String {
             out.push(ch);
         }
     }
+    assert!(!out.contains('\r'));
     out
 }
 
@@ -567,7 +822,13 @@ const fn is_unsafe_control_char(ch: char) -> bool {
     ch.is_control()
         || matches!(
             ch,
-            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
         )
 }
 
@@ -582,11 +843,15 @@ fn longest_backtick_run(text: &str) -> usize {
             current = 0;
         }
     }
+    assert!(best <= text.len());
     best
 }
 
 fn push_fenced_code_block(out: &mut String, lang: &str, content: &str) {
+    assert!(!lang.contains('`'));
+    assert!(!lang.contains('\n'));
     let fence_len = longest_backtick_run(content).saturating_add(1).max(3);
+    assert!(fence_len >= 3);
     for _ in 0..fence_len {
         out.push('`');
     }
@@ -600,14 +865,19 @@ fn push_fenced_code_block(out: &mut String, lang: &str, content: &str) {
         out.push('`');
     }
     out.push('\n');
+    assert!(out.ends_with('\n'));
 }
 
 fn format_inline_code(text: &str) -> String {
+    assert_ne!(text, "");
+    assert!(!text.chars().any(is_unsafe_control_char));
     let ticks = longest_backtick_run(text).saturating_add(1);
+    assert!(ticks >= 1);
     let needs_padding = text.starts_with('`')
         || text.ends_with('`')
         || (text.starts_with(' ') && text.ends_with(' ') && text.bytes().any(|byte| byte != b' '));
-    let mut out = String::with_capacity(text.len().saturating_add(ticks.saturating_mul(2) + 2));
+    let mut out =
+        String::with_capacity(text.len().saturating_add(ticks.saturating_mul(2).saturating_add(2)));
     for _ in 0..ticks {
         out.push('`');
     }
@@ -621,6 +891,8 @@ fn format_inline_code(text: &str) -> String {
     for _ in 0..ticks {
         out.push('`');
     }
+    assert!(out.starts_with('`'));
+    assert!(out.ends_with('`'));
     out
 }
 
@@ -648,17 +920,26 @@ fn to_snake_case_segment(raw: &str) -> String {
             prev_upper = false;
         }
     }
-    if out.is_empty() { "target".to_owned() } else { out }
+    let result = if out.is_empty() { "target".to_owned() } else { out };
+    assert_ne!(result, "");
+    assert!(!result.starts_with('_'));
+    assert!(!result.ends_with('_'));
+    assert!(!result.contains("__"));
+    result
 }
 
 fn target_call_ident(target: &str) -> String {
     let candidate = to_snake_case_segment(target);
     let starts_with_letter = candidate.as_bytes().first().is_some_and(u8::is_ascii_lowercase);
-    if starts_with_letter && !is_rust_keyword(&candidate) {
+    let ident = if starts_with_letter && !is_rust_keyword(&candidate) {
         candidate
     } else {
         "fuzz_target".to_owned()
-    }
+    };
+    assert_ne!(ident, "");
+    assert!(ident.as_bytes()[0].is_ascii_lowercase());
+    assert!(!is_rust_keyword(&ident));
+    ident
 }
 
 fn is_rust_keyword(ident: &str) -> bool {
@@ -717,33 +998,75 @@ fn is_rust_keyword(ident: &str) -> bool {
     )
 }
 
+#[derive(Clone, Copy)]
+struct EscapedRustByte {
+    bytes: [u8; 4],
+    len: usize,
+}
+
+impl EscapedRustByte {
+    fn from_byte(byte: u8) -> Self {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let (bytes, len) = match byte {
+            b'\\' => (*b"\\\\  ", 2),
+            b'"' => (*b"\\\"  ", 2),
+            b'\n' => (*b"\\n  ", 2),
+            b'\r' => (*b"\\r  ", 2),
+            b'\t' => (*b"\\t  ", 2),
+            0x20..=0x7e => ([byte, 0, 0, 0], 1),
+            _ => ([b'\\', b'x', HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0x0f)]], 4),
+        };
+        assert!(len >= 1);
+        assert!(len <= 4);
+        Self { bytes, len }
+    }
+
+    fn as_str(&self) -> &str {
+        assert!(self.len >= 1);
+        assert!(self.len <= 4);
+        let Ok(text) = std::str::from_utf8(&self.bytes[..self.len]) else {
+            unreachable!("escaped Rust byte tokens are pure ASCII");
+        };
+        text
+    }
+}
+
+fn single_line_escaped_len(bytes: &[u8]) -> Option<usize> {
+    let mut total: usize = 0;
+    for &byte in bytes {
+        total = total.saturating_add(EscapedRustByte::from_byte(byte).len);
+        if total > BYTE_LITERAL_LINE_MAX {
+            return None;
+        }
+    }
+    assert!(total <= BYTE_LITERAL_LINE_MAX);
+    Some(total)
+}
+
 fn format_rust_byte_literal(bytes: &[u8]) -> String {
+    assert!(bytes.len() <= PREVIEW_BYTES_HARD_MAX);
     if bytes.is_empty() {
         return "b\"\"".to_owned();
     }
-    let mut tokens: Vec<String> = Vec::with_capacity(bytes.len());
-    let mut total_escaped_len: usize = 0;
-    for &byte in bytes {
-        let token = escape_rust_byte(byte);
-        total_escaped_len = total_escaped_len.saturating_add(token.len());
-        tokens.push(token);
-    }
 
-    if total_escaped_len <= BYTE_LITERAL_LINE_MAX {
+    if let Some(total_escaped_len) = single_line_escaped_len(bytes) {
         let mut out = String::with_capacity(total_escaped_len + 3);
         out.push_str("b\"");
-        for token in &tokens {
-            out.push_str(token);
+        for &byte in bytes {
+            let escaped = EscapedRustByte::from_byte(byte);
+            out.push_str(escaped.as_str());
         }
         out.push('"');
+        assert_eq!(out.len(), total_escaped_len + 3);
         return out;
     }
 
-    let mut out = String::with_capacity(total_escaped_len + 32);
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2).saturating_add(32));
     out.push_str("b\"\\\n        ");
     let mut line_len: usize = 0;
-    for (index, &byte) in bytes.iter().enumerate() {
-        let raw_token = tokens[index].as_str();
+    for &byte in bytes {
+        let escaped = EscapedRustByte::from_byte(byte);
+        let raw_token = escaped.as_str();
         if line_len + raw_token.len() > BYTE_LITERAL_LINE_MAX {
             out.push_str("\\\n        ");
             line_len = 0;
@@ -751,25 +1074,17 @@ fn format_rust_byte_literal(bytes: &[u8]) -> String {
         let token = if line_len == 0 && byte == b' ' { "\\x20" } else { raw_token };
         out.push_str(token);
         line_len += token.len();
+        assert!(line_len <= BYTE_LITERAL_LINE_MAX);
     }
     out.push('"');
+    assert!(out.starts_with("b\""));
+    assert!(out.ends_with('"'));
     out
-}
-
-fn escape_rust_byte(byte: u8) -> String {
-    match byte {
-        b'\\' => "\\\\".to_owned(),
-        b'"' => "\\\"".to_owned(),
-        b'\n' => "\\n".to_owned(),
-        b'\r' => "\\r".to_owned(),
-        b'\t' => "\\t".to_owned(),
-        0x20..=0x7e => char::from(byte).to_string(),
-        _ => format!("\\x{byte:02x}"),
-    }
 }
 
 fn escape_rust_string_literal(raw: &str) -> String {
     assert!(!raw.contains('\\'));
+    assert!(!raw.chars().any(is_unsafe_control_char));
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         if ch == '"' {
@@ -778,6 +1093,7 @@ fn escape_rust_string_literal(raw: &str) -> String {
             out.push(ch);
         }
     }
+    assert!(out.len() >= raw.len());
     out
 }
 
