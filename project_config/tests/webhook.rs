@@ -5,6 +5,13 @@ const SAMPLE_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
+const fn nonzero(value: u64) -> std::num::NonZeroU64 {
+    match std::num::NonZeroU64::new(value) {
+        Some(non_zero) => non_zero,
+        None => unreachable!(),
+    }
+}
+
 fn sign_payload(secret: &[u8], payload: &[u8]) -> String {
     let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(secret)
         .unwrap_or_else(|_| unreachable!("HMAC takes a key of any length"));
@@ -154,7 +161,11 @@ fn rejects_empty_secret_malformed_headers_and_tampered_payloads() {
         format!("sha256={}", valid_header["sha256=".len()..].to_ascii_uppercase());
     let short_header = &valid_header[..valid_header.len() - 1];
     let long_header = format!("{valid_header}0");
-    let non_hex_header = format!("sha256={}g", "a".repeat(63));
+    let non_hex_low = format!("sha256={}g", "a".repeat(63));
+    let non_hex_high = format!("sha256=g{}", "a".repeat(63));
+    let nibble_slash = format!("sha256={}/", "0".repeat(63));
+    let nibble_colon = format!("sha256={}:", "9".repeat(63));
+    let nibble_backtick = format!("sha256={}`", "a".repeat(63));
     let padded_header = format!(" {valid_header}");
 
     for malformed in [
@@ -165,7 +176,11 @@ fn rejects_empty_secret_malformed_headers_and_tampered_payloads() {
         &uppercase_header,
         short_header,
         &long_header,
-        &non_hex_header,
+        &non_hex_low,
+        &non_hex_high,
+        &nibble_slash,
+        &nibble_colon,
+        &nibble_backtick,
         &padded_header,
     ] {
         assert_eq!(
@@ -193,7 +208,16 @@ fn enforces_webhook_payload_size_cap_and_event_header_validation() {
         }),
     );
 
-    for bad_event in ["", " ", "push\n", "pull request", "push\0"] {
+    let max_event = "a".repeat(project_config::WEBHOOK_EVENT_NAME_MAX_LEN);
+    let over_event = "a".repeat(project_config::WEBHOOK_EVENT_NAME_MAX_LEN + 1);
+    assert_eq!(
+        project_config::parse_github_webhook(&max_event, b"{}"),
+        Ok(project_config::ParsedWebhookEvent::Ignored(
+            project_config::IgnoreReason::UnsupportedEvent,
+        )),
+    );
+
+    for bad_event in ["", " ", "push\n", "pull request", "push\0", "push\x7f", &over_event] {
         assert_eq!(
             project_config::parse_github_webhook(bad_event, b"{}"),
             Err(project_config::WebhookParseError::InvalidEventName),
@@ -310,6 +334,86 @@ fn rejects_malformed_push_payloads() {
         Err(project_config::WebhookParseError::MissingRepositoryUrl),
     );
 
+    let empty_repo =
+        format!("{{\"ref\":\"refs/heads/main\",\"after\":{SAMPLE_SHA:?},\"repository\":{{}}}}");
+    assert_eq!(
+        project_config::parse_github_webhook("push", empty_repo.as_bytes()),
+        Err(project_config::WebhookParseError::MissingRepositoryUrl),
+    );
+
+    let missing_after = br#"{
+        "ref":"refs/heads/main",
+        "repository":{"html_url":"https://github.com/lorenzolfm/elo"}
+    }"#;
+    assert_eq!(
+        project_config::parse_github_webhook("push", missing_after),
+        Err(project_config::WebhookParseError::MissingCommitSha),
+    );
+
+    let bad_html_only = format!(
+        "{{\"ref\":\"refs/heads/main\",\"after\":{SAMPLE_SHA:?},\
+         \"repository\":{{\"html_url\":\"http://github.com/lorenzolfm/elo\"}}}}"
+    );
+    assert_eq!(
+        project_config::parse_github_webhook("push", bad_html_only.as_bytes()),
+        Err(project_config::WebhookParseError::InvalidRepositoryUrl {
+            value: "http://github.com/lorenzolfm/elo".to_owned(),
+        }),
+    );
+
+    let bad_clone_only = format!(
+        "{{\"ref\":\"refs/heads/main\",\"after\":{SAMPLE_SHA:?},\
+         \"repository\":{{\"clone_url\":\"http://github.com/lorenzolfm/elo.git\"}}}}"
+    );
+    assert_eq!(
+        project_config::parse_github_webhook("push", bad_clone_only.as_bytes()),
+        Err(project_config::WebhookParseError::InvalidRepositoryUrl {
+            value: "http://github.com/lorenzolfm/elo.git".to_owned(),
+        }),
+    );
+
+    let bad_html_with_clone = push_json(
+        "refs/heads/main",
+        SAMPLE_SHA,
+        false,
+        "http://github.com/lorenzolfm/elo",
+        "https://github.com/lorenzolfm/elo.git",
+    );
+    assert_eq!(
+        project_config::parse_github_webhook("push", &bad_html_with_clone),
+        Err(project_config::WebhookParseError::InvalidRepositoryUrl {
+            value: "http://github.com/lorenzolfm/elo".to_owned(),
+        }),
+    );
+
+    let bad_clone_with_html = push_json(
+        "refs/heads/main",
+        SAMPLE_SHA,
+        false,
+        "https://github.com/lorenzolfm/elo",
+        "http://github.com/lorenzolfm/elo.git",
+    );
+    assert_eq!(
+        project_config::parse_github_webhook("push", &bad_clone_with_html),
+        Err(project_config::WebhookParseError::InvalidRepositoryUrl {
+            value: "http://github.com/lorenzolfm/elo.git".to_owned(),
+        }),
+    );
+
+    let short_sha = push_json(
+        "refs/heads/main",
+        "0123456789abcdef",
+        false,
+        "https://github.com/lorenzolfm/elo",
+        "https://github.com/lorenzolfm/elo.git",
+    );
+    assert_eq!(
+        project_config::parse_github_webhook("push", &short_sha),
+        Err(project_config::WebhookParseError::InvalidCommitSha {
+            value: "0123456789abcdef".to_owned(),
+        }),
+    );
+
     let mismatched_urls = push_json(
         "refs/heads/main",
         SAMPLE_SHA,
@@ -367,15 +471,18 @@ fn parses_pull_request_events_and_filters_actions_and_drafts() {
             "https://github.com/lorenzolfm/elo.git",
         );
         let parsed = project_config::parse_github_webhook("pull_request", &payload).unwrap();
-        let project_config::ParsedWebhookEvent::Event(project_config::WebhookEvent::PullRequest(
-            pull_request,
-        )) = parsed
-        else {
+        let project_config::ParsedWebhookEvent::Event(event) = parsed else {
             panic!("expected pull request event for {action_name}");
+        };
+        assert_eq!(event.repo_url(), "https://github.com/lorenzolfm/elo");
+        assert_eq!(event.target_branch(), "main");
+        assert_eq!(event.commit_sha(), SAMPLE_SHA);
+        let project_config::WebhookEvent::PullRequest(pull_request) = event else {
+            panic!("expected pull request variant for {action_name}");
         };
         assert_eq!(pull_request.repo_url(), "https://github.com/lorenzolfm/elo");
         assert_eq!(pull_request.base_branch(), "main");
-        assert_eq!(pull_request.number(), 42);
+        assert_eq!(pull_request.number(), nonzero(42));
         assert_eq!(pull_request.commit_sha(), SAMPLE_SHA);
         assert_eq!(pull_request.action(), expected_action);
     }
@@ -434,7 +541,29 @@ fn parses_pull_request_events_and_filters_actions_and_drafts() {
     else {
         panic!("expected pull request event with nested number");
     };
-    assert_eq!(pr.number(), 99);
+    assert_eq!(pr.number(), nonzero(99));
+
+    let top_level_only_number = format!(
+        "{{\
+         \"action\":\"opened\",\
+         \"number\":88,\
+         \"pull_request\":{{\
+           \"head\":{{\"sha\":{SAMPLE_SHA:?}}},\
+           \"base\":{{\"ref\":\"main\"}}\
+         }},\
+         \"repository\":{{\"html_url\":\"https://github.com/lorenzolfm/elo\"}}\
+         }}"
+    );
+    let parsed_top =
+        project_config::parse_github_webhook("pull_request", top_level_only_number.as_bytes())
+            .unwrap();
+    let project_config::ParsedWebhookEvent::Event(project_config::WebhookEvent::PullRequest(
+        top_pr,
+    )) = parsed_top
+    else {
+        panic!("expected pull request event with top-level number");
+    };
+    assert_eq!(top_pr.number(), nonzero(88));
 }
 
 #[test]
@@ -490,16 +619,77 @@ fn rejects_malformed_pull_request_payloads() {
         project_config::parse_github_webhook("pull_request", missing_pr),
         Err(project_config::WebhookParseError::MissingPullRequest),
     );
+
+    assert!(matches!(
+        project_config::parse_github_webhook("pull_request", b"{not-json"),
+        Err(project_config::WebhookParseError::InvalidJson { .. }),
+    ));
+
+    let missing_number = format!(
+        "{{\
+         \"action\":\"opened\",\
+         \"pull_request\":{{\
+           \"head\":{{\"sha\":{SAMPLE_SHA:?}}},\
+           \"base\":{{\"ref\":\"main\"}}\
+         }},\
+         \"repository\":{{\"html_url\":\"https://github.com/lorenzolfm/elo\"}}\
+         }}"
+    );
+    assert_eq!(
+        project_config::parse_github_webhook("pull_request", missing_number.as_bytes()),
+        Err(project_config::WebhookParseError::MissingPullRequestNumber),
+    );
+
+    let missing_head = br#"{
+        "action":"opened",
+        "number":1,
+        "pull_request":{"base":{"ref":"main"}},
+        "repository":{"html_url":"https://github.com/lorenzolfm/elo"}
+    }"#;
+    assert_eq!(
+        project_config::parse_github_webhook("pull_request", missing_head),
+        Err(project_config::WebhookParseError::MissingPullRequestHead),
+    );
+
+    let missing_base = format!(
+        "{{\
+         \"action\":\"opened\",\
+         \"number\":1,\
+         \"pull_request\":{{\"head\":{{\"sha\":{SAMPLE_SHA:?}}}}},\
+         \"repository\":{{\"html_url\":\"https://github.com/lorenzolfm/elo\"}}\
+         }}"
+    );
+    assert_eq!(
+        project_config::parse_github_webhook("pull_request", missing_base.as_bytes()),
+        Err(project_config::WebhookParseError::MissingPullRequestBase),
+    );
+
+    let bad_base_branch = pull_request_json(
+        "opened",
+        5,
+        false,
+        "bad..branch",
+        SAMPLE_SHA,
+        "https://github.com/lorenzolfm/elo",
+    );
+    assert_eq!(
+        project_config::parse_github_webhook("pull_request", &bad_base_branch),
+        Err(project_config::WebhookParseError::InvalidBranch { value: "bad..branch".to_owned() }),
+    );
 }
 
 #[test]
 fn normalizes_repo_urls_consistently_and_rejects_invalid_ones() {
+    let max_path = "a".repeat(project_config::REPO_URL_MAX_LEN - "https://example.com/".len());
+    let max_url = format!("https://example.com/{max_path}");
+    let over_url = format!("{max_url}a");
     for (input, expected) in [
         ("https://github.com/lorenzolfm/elo", "https://github.com/lorenzolfm/elo"),
         ("https://GITHUB.COM/lorenzolfm/elo.git", "https://github.com/lorenzolfm/elo"),
         ("HTTPS://GitHub.Com:443/lorenzolfm/elo.git", "https://github.com/lorenzolfm/elo"),
         ("https://Git.Example.Com:8443/Team/Repo.git", "https://git.example.com:8443/Team/Repo"),
         ("https://github.com/lorenzolfm/elo.git.git", "https://github.com/lorenzolfm/elo.git"),
+        (max_url.as_str(), max_url.as_str()),
     ] {
         assert_eq!(
             project_config::normalize_repo_url(input),
@@ -510,10 +700,16 @@ fn normalizes_repo_urls_consistently_and_rejects_invalid_ones() {
 
     for invalid in [
         "",
+        "https:/",
+        "https://",
         "http://github.com/lorenzolfm/elo",
         "git@github.com:lorenzolfm/elo.git",
         "https://github.com",
         "https://github.com/",
+        "https://github.com:0/lorenzolfm/elo",
+        "https://github.com:0443/lorenzolfm/elo",
+        "https://github.com:65536/lorenzolfm/elo",
+        "https://-bad.com/lorenzolfm/elo",
         "https://github.com/lorenzolfm/elo/",
         "https://github.com/lorenzolfm/.git",
         "https://github.com/lorenzolfm/..git",
@@ -522,6 +718,7 @@ fn normalizes_repo_urls_consistently_and_rejects_invalid_ones() {
         "https://github.com/lorenzolfm/elo#readme",
         "https://github.com/lorenzolfm/../elo",
         "https://user:pass@github.com/lorenzolfm/elo",
+        over_url.as_str(),
     ] {
         assert_eq!(
             project_config::normalize_repo_url(invalid),
@@ -608,7 +805,7 @@ fn evaluates_trigger_policy_with_empty_branches_fallback_and_allowlist() {
             commit_sha: SAMPLE_SHA.to_owned(),
             ref_name: "refs/pull/42/head".to_owned(),
             reason: project_config::TriggerReason::PullRequest {
-                number: 42,
+                number: nonzero(42),
                 base_branch: "main".to_owned(),
                 action: project_config::PullRequestAction::Synchronize,
             },
@@ -649,7 +846,7 @@ fn evaluates_trigger_policy_with_empty_branches_fallback_and_allowlist() {
             commit_sha: SAMPLE_SHA.to_owned(),
             ref_name: "refs/pull/43/head".to_owned(),
             reason: project_config::TriggerReason::PullRequest {
-                number: 43,
+                number: nonzero(43),
                 base_branch: "release".to_owned(),
                 action: project_config::PullRequestAction::Opened,
             },
@@ -756,7 +953,7 @@ fn verifies_end_to_end_webhook_flow_against_elo_example_config() {
             commit_sha: SAMPLE_SHA.to_owned(),
             ref_name: "refs/pull/17/head".to_owned(),
             reason: project_config::TriggerReason::PullRequest {
-                number: 17,
+                number: nonzero(17),
                 base_branch: "main".to_owned(),
                 action: project_config::PullRequestAction::Opened,
             },
@@ -779,4 +976,77 @@ fn verifies_end_to_end_webhook_flow_against_elo_example_config() {
         project_config::evaluate_trigger(&elo_opted_in, &elo_feature_push),
         project_config::TriggerDecision::Skip(project_config::SkipReason::BranchNotAllowed),
     );
+}
+
+#[test]
+fn formats_webhook_enums_and_errors_for_display() {
+    assert_eq!(project_config::SignatureCheck::Valid.to_string(), "valid signature");
+    assert_eq!(
+        project_config::SignatureCheck::EmptySecret.to_string(),
+        "webhook secret must not be empty",
+    );
+    assert!(project_config::SignatureCheck::MalformedHeader.to_string().contains("sha256="));
+    assert!(project_config::SignatureCheck::InvalidSignature.to_string().contains("HMAC-SHA256"));
+
+    assert_eq!(project_config::PullRequestAction::Opened.to_string(), "opened");
+    assert_eq!(project_config::PullRequestAction::Synchronize.to_string(), "synchronize");
+    assert_eq!(project_config::PullRequestAction::Reopened.to_string(), "reopened");
+
+    for reason in [
+        project_config::IgnoreReason::Ping,
+        project_config::IgnoreReason::UnsupportedEvent,
+        project_config::IgnoreReason::TagPush,
+        project_config::IgnoreReason::UnsupportedRef,
+        project_config::IgnoreReason::BranchDeleted,
+        project_config::IgnoreReason::PullRequestDraft,
+        project_config::IgnoreReason::PullRequestActionIgnored,
+    ] {
+        assert_ne!(reason.to_string(), "");
+    }
+
+    for skip in [
+        project_config::SkipReason::RepositoryMismatch,
+        project_config::SkipReason::PushTriggersDisabled,
+        project_config::SkipReason::PullRequestTriggersDisabled,
+        project_config::SkipReason::BranchNotAllowed,
+    ] {
+        assert_ne!(skip.to_string(), "");
+    }
+
+    assert_eq!(
+        project_config::TriggerReason::Push { branch: "main".to_owned() }.to_string(),
+        "push to main",
+    );
+    assert_eq!(
+        project_config::TriggerReason::PullRequest {
+            number: nonzero(7),
+            base_branch: "main".to_owned(),
+            action: project_config::PullRequestAction::Reopened,
+        }
+        .to_string(),
+        "pull request #7 (reopened) targeting main",
+    );
+
+    for error in [
+        project_config::WebhookParseError::PayloadTooLarge { bytes: 2, max: 1 },
+        project_config::WebhookParseError::InvalidEventName,
+        project_config::WebhookParseError::InvalidJson { message: "eof".to_owned() },
+        project_config::WebhookParseError::MissingRepositoryUrl,
+        project_config::WebhookParseError::InvalidRepositoryUrl { value: "http://x".to_owned() },
+        project_config::WebhookParseError::MismatchedRepositoryUrls {
+            html_url: "https://a/b".to_owned(),
+            clone_url: "https://a/c".to_owned(),
+        },
+        project_config::WebhookParseError::InvalidBranch { value: "bad..".to_owned() },
+        project_config::WebhookParseError::MissingCommitSha,
+        project_config::WebhookParseError::InvalidCommitSha { value: "abc".to_owned() },
+        project_config::WebhookParseError::MissingPullRequest,
+        project_config::WebhookParseError::MissingPullRequestHead,
+        project_config::WebhookParseError::MissingPullRequestBase,
+        project_config::WebhookParseError::MissingPullRequestNumber,
+        project_config::WebhookParseError::InvalidPullRequestNumber { value: 0 },
+        project_config::WebhookParseError::MismatchedPullRequestNumber { top_level: 1, nested: 2 },
+    ] {
+        assert_ne!(error.to_string(), "");
+    }
 }

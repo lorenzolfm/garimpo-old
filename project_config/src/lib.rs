@@ -45,6 +45,7 @@ pub use crate::webhook::SignatureCheck;
 pub use crate::webhook::SkipReason;
 pub use crate::webhook::TriggerDecision;
 pub use crate::webhook::TriggerReason;
+pub use crate::webhook::WEBHOOK_EVENT_NAME_MAX_LEN;
 pub use crate::webhook::WEBHOOK_PAYLOAD_BYTES_MAX;
 pub use crate::webhook::WebhookEvent;
 pub use crate::webhook::WebhookParseError;

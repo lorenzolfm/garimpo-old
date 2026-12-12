@@ -460,7 +460,7 @@ fn is_valid_authority(authority: &str) -> bool {
     host.split('.').all(is_valid_host_label)
 }
 
-fn is_valid_host_label(label: &str) -> bool {
+pub(crate) fn is_valid_host_label(label: &str) -> bool {
     if label.is_empty() || label.len() > DNS_LABEL_MAX_LEN {
         return false;
     }
@@ -473,14 +473,14 @@ fn is_valid_host_label(label: &str) -> bool {
     bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
 }
 
-fn is_valid_port(port: &str) -> bool {
+pub(crate) fn is_valid_port(port: &str) -> bool {
     if port.starts_with('0') || !port.bytes().all(|byte| byte.is_ascii_digit()) {
         return false;
     }
     port.parse::<u16>().is_ok()
 }
 
-fn is_valid_url_path(path: &str) -> bool {
+pub(crate) fn is_valid_url_path(path: &str) -> bool {
     assert!(path.len() < REPO_URL_MAX_LEN);
     path.split('/').all(|segment| {
         !segment.is_empty()
@@ -495,7 +495,7 @@ const fn is_valid_url_path_byte(byte: u8) -> bool {
         && !matches!(byte, b'?' | b'#' | b'"' | b'\'' | b'<' | b'>' | b'`' | b'\\')
 }
 
-fn is_valid_branch(value: &str) -> bool {
+pub(crate) fn is_valid_branch(value: &str) -> bool {
     if value.len() > BRANCH_MAX_LEN {
         return false;
     }
@@ -684,6 +684,6 @@ const fn is_lower_alnum(byte: u8) -> bool {
     byte.is_ascii_lowercase() || byte.is_ascii_digit()
 }
 
-const fn is_lower_hex(byte: u8) -> bool {
+pub(crate) const fn is_lower_hex(byte: u8) -> bool {
     byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')
 }
