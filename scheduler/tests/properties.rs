@@ -79,7 +79,8 @@ fn can_book_rejects_overlaps_admits_adjacent_and_is_order_independent() {
     );
 
     runner()
-        .run(&strategy, |(existing, candidate, perm_keys)| {
+        .run(&strategy, |(existing, candidate_slot, perm_keys)| {
+            let candidate = candidate_slot.booking_candidate();
             let result = scheduler::can_book(&existing, &candidate);
 
             let expected_conflict = existing.iter().any(|slot| {
@@ -112,17 +113,20 @@ fn can_book_rejects_overlaps_admits_adjacent_and_is_order_independent() {
                 candidate.window.ends_at() + time::Duration::seconds(60),
             )
             .unwrap();
-            let adjacent = scheduler::BookedSlot {
-                id: scheduler::SlotId::new(candidate.id.get() + 1_000),
+            let adjacent_slot = scheduler::BookedSlot {
+                id: scheduler::SlotId::new(candidate_slot.id.get() + 1_000),
                 window: adjacent_window,
-                ..candidate.clone()
+                ..candidate_slot.clone()
             };
             proptest::prop_assert_eq!(
-                scheduler::can_book(std::slice::from_ref(&candidate), &adjacent),
+                scheduler::can_book(
+                    std::slice::from_ref(&candidate_slot),
+                    &adjacent_slot.booking_candidate(),
+                ),
                 Ok(())
             );
             proptest::prop_assert_eq!(
-                scheduler::can_book(std::slice::from_ref(&adjacent), &candidate),
+                scheduler::can_book(std::slice::from_ref(&adjacent_slot), &candidate),
                 Ok(())
             );
 
@@ -208,11 +212,11 @@ fn plan_tick_transitions_cleanly_through_lifecycle_without_exceeding_capacity() 
         (unit_strategy(), kind_strategy(), 0_i64..=600, 10_i64..=200),
         1..16,
     );
-    let strategy = (slot_specs, 1_i64..=60);
+    let strategy = (slot_specs, 1_u32..=60);
 
     runner()
         .run(&strategy, |(specs, grace_secs)| {
-            let grace = time::Duration::seconds(grace_secs);
+            let grace_period = scheduler::GracePeriod::from_seconds(grace_secs).unwrap();
             let mut booked_slots: Vec<scheduler::BookedSlot> = Vec::new();
             for (index, (unit_id, kind, start, len)) in specs.into_iter().enumerate() {
                 let id = scheduler::SlotId::new(i64::try_from(index + 1).unwrap());
@@ -224,7 +228,7 @@ fn plan_tick_transitions_cleanly_through_lifecycle_without_exceeding_capacity() 
                     window: scheduler::TimeWindow::new(ts(start), ts(start + len)).unwrap(),
                     status: scheduler::SlotStatus::Scheduled,
                 };
-                if scheduler::can_book(&booked_slots, &candidate).is_ok() {
+                if scheduler::can_book(&booked_slots, &candidate.booking_candidate()).is_ok() {
                     booked_slots.push(candidate);
                 }
             }
@@ -233,7 +237,7 @@ fn plan_tick_transitions_cleanly_through_lifecycle_without_exceeding_capacity() 
                 std::collections::BTreeSet::new();
             for slot in &booked_slots {
                 ticks.insert(slot.window.starts_at());
-                let stop_at = slot.window.graceful_stop_at(grace);
+                let stop_at = slot.window.graceful_stop_at(grace_period);
                 ticks.insert(stop_at);
                 ticks.insert(slot.window.starts_at() + time::Duration::seconds(1));
                 ticks.insert(slot.window.ends_at() - time::Duration::seconds(1));
@@ -250,22 +254,27 @@ fn plan_tick_transitions_cleanly_through_lifecycle_without_exceeding_capacity() 
 
             for now in ticks {
                 for run in &mut active_runs {
-                    if run.state == scheduler::RunState::Scheduled {
-                        run.state =
-                            run.state.transition(scheduler::RunState::Running, run.kind).unwrap();
-                        if let Some(slot_id) = run.slot_id {
+                    if let scheduler::ActiveRunState::Scheduled { preemption_requested } = run.state
+                    {
+                        let transitioned = run
+                            .run_state()
+                            .transition(scheduler::RunState::Running, run.kind())
+                            .unwrap();
+                        proptest::prop_assert_eq!(transitioned, scheduler::RunState::Running);
+                        run.state = scheduler::ActiveRunState::Running { preemption_requested };
+                        if let Some(slot_id) = run.slot_id() {
                             lifecycle_stages.entry(slot_id).or_default().push("running");
                         }
                     }
                 }
 
-                let actions = scheduler::plan_tick(now, grace, &booked_slots, &active_runs);
+                let actions = scheduler::plan_tick(now, grace_period, &booked_slots, &active_runs);
 
                 let mut rev_slots = booked_slots.clone();
                 rev_slots.reverse();
                 let mut rev_runs = active_runs.clone();
                 rev_runs.reverse();
-                let rev_actions = scheduler::plan_tick(now, grace, &rev_slots, &rev_runs);
+                let rev_actions = scheduler::plan_tick(now, grace_period, &rev_slots, &rev_runs);
                 proptest::prop_assert_eq!(&actions, &rev_actions);
 
                 for action in actions {
@@ -278,66 +287,67 @@ fn plan_tick_transitions_cleanly_through_lifecycle_without_exceeding_capacity() 
                                 scheduler::SlotStatus::Scheduled
                             );
                             proptest::prop_assert!(slot.window.contains(now));
-                            let unit_busy = active_runs.iter().any(|run| {
-                                run.state.is_active()
-                                    && run.capacity_unit_id == slot.capacity_unit_id
-                            });
+                            let unit_busy = active_runs
+                                .iter()
+                                .any(|run| run.capacity_unit_id == slot.capacity_unit_id);
                             proptest::prop_assert!(!unit_busy);
 
-                            slot.status = scheduler::SlotStatus::Active;
+                            slot.status =
+                                slot.status.transition(scheduler::SlotStatus::Active).unwrap();
                             let run_id = scheduler::RunId::new(next_run_id);
                             next_run_id += 1;
                             active_runs.push(scheduler::ActiveRun {
                                 id: run_id,
-                                slot_id: Some(slot.id),
+                                origin: scheduler::RunOrigin::Booked {
+                                    slot_id: slot.id,
+                                    kind: slot.kind,
+                                },
                                 capacity_unit_id: slot.capacity_unit_id.clone(),
                                 project_id: slot.project_id,
-                                kind: slot.kind,
-                                state: scheduler::RunState::Scheduled,
+                                state: scheduler::ActiveRunState::Scheduled {
+                                    preemption_requested: false,
+                                },
                                 window: slot.window,
-                                stopping_at: None,
-                                preemption_requested: false,
                             });
                             lifecycle_stages.entry(slot.id).or_default().push("scheduled");
                         },
                         scheduler::ScheduleAction::RequestGracefulStop { run_id, reason } => {
                             proptest::prop_assert_eq!(reason, scheduler::StopReason::SlotEnding);
                             let run = active_runs.iter_mut().find(|run| run.id == run_id).unwrap();
-                            proptest::prop_assert_ne!(run.state, scheduler::RunState::Stopping);
-                            if run.state == scheduler::RunState::Scheduled {
-                                run.state = run
-                                    .state
-                                    .transition(scheduler::RunState::Running, run.kind)
-                                    .unwrap();
-                                if let Some(slot_id) = run.slot_id {
-                                    lifecycle_stages.entry(slot_id).or_default().push("running");
-                                }
-                            }
-                            run.state = run
-                                .state
-                                .transition(scheduler::RunState::Stopping, run.kind)
+                            let transitioned = run
+                                .run_state()
+                                .transition(scheduler::RunState::Stopping, run.kind())
                                 .unwrap();
-                            run.stopping_at = Some(now);
-                            if let Some(slot_id) = run.slot_id {
+                            proptest::prop_assert_eq!(transitioned, scheduler::RunState::Stopping);
+                            run.state =
+                                scheduler::ActiveRunState::Stopping { started_at: now, reason };
+                            if let Some(slot_id) = run.slot_id() {
                                 lifecycle_stages.entry(slot_id).or_default().push("stopping");
                             }
                         },
                         scheduler::ScheduleAction::ForceKill { run_id, reason } => {
                             proptest::prop_assert_eq!(reason, scheduler::StopReason::SlotEnded);
-                            let run = active_runs.iter_mut().find(|run| run.id == run_id).unwrap();
+                            let index =
+                                active_runs.iter().position(|run| run.id == run_id).unwrap();
+                            let run = active_runs.remove(index);
                             proptest::prop_assert!(now >= run.window.ends_at());
-                            let terminal = match run.kind {
+                            let terminal = match run.kind() {
                                 scheduler::TestKind::Fuzz => scheduler::RunState::Completed,
                                 scheduler::TestKind::Mutation => scheduler::RunState::Incomplete,
                             };
-                            run.state = terminal;
-                            if let Some(slot_id) = run.slot_id {
+                            let transitioned =
+                                run.run_state().transition(terminal, run.kind()).unwrap();
+                            proptest::prop_assert_eq!(transitioned, terminal);
+                            if let Some(slot_id) = run.slot_id() {
                                 lifecycle_stages.entry(slot_id).or_default().push("force_kill");
                                 let slot = booked_slots
                                     .iter_mut()
                                     .find(|slot| slot.id == slot_id)
                                     .unwrap();
-                                slot.status = scheduler::SlotStatus::Completed;
+                                slot.status = slot
+                                    .status
+                                    .transition(scheduler::SlotStatus::Completed)
+                                    .unwrap();
                             }
                         },
                         scheduler::ScheduleAction::StartIdle { .. } => {
@@ -353,9 +363,7 @@ fn plan_tick_transitions_cleanly_through_lifecycle_without_exceeding_capacity() 
                     usize,
                 > = std::collections::BTreeMap::new();
                 for run in &active_runs {
-                    if run.state.is_active() {
-                        *active_per_unit.entry(run.capacity_unit_id.clone()).or_insert(0) += 1;
-                    }
+                    *active_per_unit.entry(run.capacity_unit_id.clone()).or_insert(0) += 1;
                 }
                 for (_, count) in active_per_unit {
                     proptest::prop_assert!(count <= 1);
@@ -383,12 +391,12 @@ fn plan_tick_with_idle_never_exceeds_capacity_and_preempts_for_booked_slots() {
             (unit_strategy(), 1_i64..=10, 0_i64..=300, 60_i64..=200, 0_u32..=20),
             1..8,
         ),
-        1_i64..=30,
+        0_u32..=30,
     );
 
     runner()
         .run(&strategy, |(booked_specs, idle_specs, grace_secs)| {
-            let grace = time::Duration::seconds(grace_secs);
+            let grace_period = scheduler::GracePeriod::from_seconds(grace_secs).unwrap();
             let mut booked_slots: Vec<scheduler::BookedSlot> = Vec::new();
             for (index, (unit_id, start, len)) in booked_specs.into_iter().enumerate() {
                 let candidate = scheduler::BookedSlot {
@@ -399,7 +407,7 @@ fn plan_tick_with_idle_never_exceeds_capacity_and_preempts_for_booked_slots() {
                     window: scheduler::TimeWindow::new(ts(start), ts(start + len)).unwrap(),
                     status: scheduler::SlotStatus::Scheduled,
                 };
-                if scheduler::can_book(&booked_slots, &candidate).is_ok() {
+                if scheduler::can_book(&booked_slots, &candidate.booking_candidate()).is_ok() {
                     booked_slots.push(candidate);
                 }
             }
@@ -421,7 +429,7 @@ fn plan_tick_with_idle_never_exceeds_capacity_and_preempts_for_booked_slots() {
                 let now = ts(tick);
                 let actions = scheduler::plan_tick_with_idle(
                     now,
-                    grace,
+                    grace_period,
                     &booked_slots,
                     &active_runs,
                     &idle_candidates,
@@ -432,17 +440,20 @@ fn plan_tick_with_idle_never_exceeds_capacity_and_preempts_for_booked_slots() {
                         scheduler::ScheduleAction::StartSlot(slot_id) => {
                             let slot =
                                 booked_slots.iter_mut().find(|slot| slot.id == slot_id).unwrap();
-                            slot.status = scheduler::SlotStatus::Active;
+                            slot.status =
+                                slot.status.transition(scheduler::SlotStatus::Active).unwrap();
                             active_runs.push(scheduler::ActiveRun {
                                 id: scheduler::RunId::new(next_run_id),
-                                slot_id: Some(slot.id),
+                                origin: scheduler::RunOrigin::Booked {
+                                    slot_id: slot.id,
+                                    kind: slot.kind,
+                                },
                                 capacity_unit_id: slot.capacity_unit_id.clone(),
                                 project_id: slot.project_id,
-                                kind: slot.kind,
-                                state: scheduler::RunState::Running,
+                                state: scheduler::ActiveRunState::Running {
+                                    preemption_requested: false,
+                                },
                                 window: slot.window,
-                                stopping_at: None,
-                                preemption_requested: false,
                             });
                             next_run_id += 1;
                         },
@@ -452,36 +463,60 @@ fn plan_tick_with_idle_never_exceeds_capacity_and_preempts_for_booked_slots() {
                             window,
                         } => {
                             proptest::prop_assert!(window.contains(now));
+                            proptest::prop_assert_eq!(window.starts_at(), now);
+                            proptest::prop_assert!(now < window.graceful_stop_at(grace_period));
                             active_runs.push(scheduler::ActiveRun {
                                 id: scheduler::RunId::new(next_run_id),
-                                slot_id: None,
+                                origin: scheduler::RunOrigin::Idle,
                                 capacity_unit_id,
                                 project_id,
-                                kind: scheduler::TestKind::Fuzz,
-                                state: scheduler::RunState::Running,
+                                state: scheduler::ActiveRunState::Running {
+                                    preemption_requested: false,
+                                },
                                 window,
-                                stopping_at: None,
-                                preemption_requested: false,
                             });
                             next_run_id += 1;
                         },
-                        scheduler::ScheduleAction::RequestGracefulStop { run_id, .. } => {
+                        scheduler::ScheduleAction::RequestGracefulStop { run_id, reason } => {
                             let run = active_runs.iter_mut().find(|run| run.id == run_id).unwrap();
-                            run.state = scheduler::RunState::Stopping;
-                            run.stopping_at = Some(now);
+                            let transitioned = run
+                                .run_state()
+                                .transition(scheduler::RunState::Stopping, run.kind())
+                                .unwrap();
+                            proptest::prop_assert_eq!(transitioned, scheduler::RunState::Stopping);
+                            run.state =
+                                scheduler::ActiveRunState::Stopping { started_at: now, reason };
                         },
                         scheduler::ScheduleAction::ForceKill { run_id, reason } => {
-                            let run = active_runs.iter_mut().find(|run| run.id == run_id).unwrap();
-                            run.state = match reason {
+                            let index =
+                                active_runs.iter().position(|run| run.id == run_id).unwrap();
+                            let run = active_runs.remove(index);
+                            let terminal = match reason {
                                 scheduler::StopReason::ManualPreemption
                                 | scheduler::StopReason::BookedSlotPreemption => {
                                     scheduler::RunState::Preempted
                                 },
                                 scheduler::StopReason::SlotEnding
-                                | scheduler::StopReason::SlotEnded => {
-                                    scheduler::RunState::Completed
+                                | scheduler::StopReason::SlotEnded => match run.kind() {
+                                    scheduler::TestKind::Fuzz => scheduler::RunState::Completed,
+                                    scheduler::TestKind::Mutation => {
+                                        scheduler::RunState::Incomplete
+                                    },
                                 },
                             };
+                            let transitioned =
+                                run.run_state().transition(terminal, run.kind()).unwrap();
+                            proptest::prop_assert_eq!(transitioned, terminal);
+                            if let Some(slot_id) = run.slot_id() {
+                                let slot = booked_slots
+                                    .iter_mut()
+                                    .find(|slot| slot.id == slot_id)
+                                    .unwrap();
+                                slot.status = slot
+                                    .status
+                                    .transition(scheduler::SlotStatus::Completed)
+                                    .unwrap();
+                            }
                         },
                     }
                 }
@@ -491,9 +526,7 @@ fn plan_tick_with_idle_never_exceeds_capacity_and_preempts_for_booked_slots() {
                     usize,
                 > = std::collections::BTreeMap::new();
                 for run in &active_runs {
-                    if run.state.is_active() {
-                        *active_per_unit.entry(run.capacity_unit_id.clone()).or_insert(0) += 1;
-                    }
+                    *active_per_unit.entry(run.capacity_unit_id.clone()).or_insert(0) += 1;
                 }
                 for (_, count) in active_per_unit {
                     proptest::prop_assert!(count <= 1);

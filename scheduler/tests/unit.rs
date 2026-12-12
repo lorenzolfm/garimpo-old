@@ -19,6 +19,17 @@ fn window(start_sec: i64, end_sec: i64) -> scheduler::TimeWindow {
     }
 }
 
+fn grace(seconds: u32) -> scheduler::GracePeriod {
+    match scheduler::GracePeriod::from_seconds(seconds) {
+        Ok(period) => period,
+        Err(error) => unreachable!("valid grace period in test: {error}"),
+    }
+}
+
+fn candidate(unit_name: &str, start_sec: i64, end_sec: i64) -> scheduler::BookingCandidate {
+    scheduler::BookingCandidate::new(unit(unit_name), window(start_sec, end_sec))
+}
+
 fn slot(
     id: i64,
     unit_name: &str,
@@ -50,7 +61,7 @@ fn capacity_unit_id_validation_and_serde() {
 
     assert_eq!(scheduler::CapacityUnitId::new(""), Err(scheduler::CapacityUnitIdError::Empty));
     assert_eq!(
-        scheduler::CapacityUnitId::new("a".repeat(65)),
+        scheduler::CapacityUnitId::new("a".repeat(scheduler::CAPACITY_UNIT_ID_BYTES_MAX + 1)),
         Err(scheduler::CapacityUnitIdError::TooLong)
     );
     for invalid in ["-a", "a-", "_a", "a_", "Upper", "with space", "a/b", "a\0b"] {
@@ -97,6 +108,29 @@ fn capacity_unit_bounds_and_serde() {
 }
 
 #[test]
+fn grace_period_validation_and_serde() {
+    assert!(scheduler::GracePeriod::ZERO.is_zero());
+    assert_eq!(scheduler::GracePeriod::ZERO.as_duration(), time::Duration::ZERO);
+    assert_eq!(
+        scheduler::GracePeriod::new(time::Duration::seconds(-1)),
+        Err(scheduler::GracePeriodError::Negative)
+    );
+    assert_eq!(
+        scheduler::GracePeriod::new(scheduler::GRACE_PERIOD_MAX + time::Duration::seconds(1)),
+        Err(scheduler::GracePeriodError::ExceedsMaxDuration)
+    );
+
+    let valid = grace(60);
+    assert!(!valid.is_zero());
+    let json = serde_json::to_string(&valid).unwrap();
+    let back: scheduler::GracePeriod = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, valid);
+
+    let negative_json = serde_json::to_string(&time::Duration::seconds(-5)).unwrap();
+    assert!(serde_json::from_str::<scheduler::GracePeriod>(&negative_json).is_err());
+}
+
+#[test]
 fn time_window_validation_boundaries_and_serde() {
     assert_eq!(
         scheduler::TimeWindow::new(ts(100), ts(100)),
@@ -106,7 +140,7 @@ fn time_window_validation_boundaries_and_serde() {
         scheduler::TimeWindow::new(ts(101), ts(100)),
         Err(scheduler::TimeWindowError::NonPositiveDuration)
     );
-    let max_secs = scheduler::MAX_WINDOW_DURATION.whole_seconds();
+    let max_secs = scheduler::WINDOW_DURATION_MAX.whole_seconds();
     assert!(scheduler::TimeWindow::new(ts(0), ts(max_secs)).is_ok());
     assert_eq!(
         scheduler::TimeWindow::new(ts(0), ts(max_secs + 1)),
@@ -126,10 +160,9 @@ fn time_window_validation_boundaries_and_serde() {
     assert_eq!(w.remaining_seconds_at(ts(200)), 0);
     assert_eq!(w.remaining_seconds_at(ts(250)), 0);
 
-    assert_eq!(w.graceful_stop_at(time::Duration::seconds(30)), ts(170));
-    assert_eq!(w.graceful_stop_at(time::Duration::ZERO), ts(200));
-    assert_eq!(w.graceful_stop_at(time::Duration::seconds(-10)), ts(200));
-    assert_eq!(w.graceful_stop_at(time::Duration::seconds(500)), ts(100));
+    assert_eq!(w.graceful_stop_at(grace(30)), ts(170));
+    assert_eq!(w.graceful_stop_at(scheduler::GracePeriod::ZERO), ts(200));
+    assert_eq!(w.graceful_stop_at(grace(500)), ts(100));
 
     let adjacent = window(200, 300);
     assert!(!w.overlaps(adjacent));
@@ -151,16 +184,55 @@ fn time_window_validation_boundaries_and_serde() {
 }
 
 #[test]
-fn run_state_and_target_state_transitions() {
+fn slot_run_and_target_state_transitions() {
+    assert_eq!(
+        scheduler::SlotStatus::Scheduled.transition(scheduler::SlotStatus::Active),
+        Ok(scheduler::SlotStatus::Active)
+    );
+    assert_eq!(
+        scheduler::SlotStatus::Scheduled.transition(scheduler::SlotStatus::Cancelled),
+        Ok(scheduler::SlotStatus::Cancelled)
+    );
+    assert_eq!(
+        scheduler::SlotStatus::Active.transition(scheduler::SlotStatus::Completed),
+        Ok(scheduler::SlotStatus::Completed)
+    );
+    assert_eq!(
+        scheduler::SlotStatus::Active.transition(scheduler::SlotStatus::Cancelled),
+        Ok(scheduler::SlotStatus::Cancelled)
+    );
+    assert!(scheduler::SlotStatus::Completed.transition(scheduler::SlotStatus::Active).is_err());
+    assert!(scheduler::SlotStatus::Cancelled.transition(scheduler::SlotStatus::Scheduled).is_err());
+
     assert_eq!(
         scheduler::RunState::Scheduled
             .transition(scheduler::RunState::Running, scheduler::TestKind::Fuzz),
         Ok(scheduler::RunState::Running)
     );
     assert_eq!(
+        scheduler::RunState::Scheduled
+            .transition(scheduler::RunState::Stopping, scheduler::TestKind::Fuzz),
+        Ok(scheduler::RunState::Stopping)
+    );
+    assert_eq!(
         scheduler::RunState::Running
             .transition(scheduler::RunState::Stopping, scheduler::TestKind::Mutation),
         Ok(scheduler::RunState::Stopping)
+    );
+    assert_eq!(
+        scheduler::RunState::Running
+            .transition(scheduler::RunState::Incomplete, scheduler::TestKind::Mutation),
+        Ok(scheduler::RunState::Incomplete)
+    );
+    assert!(
+        scheduler::RunState::Running
+            .transition(scheduler::RunState::Incomplete, scheduler::TestKind::Fuzz)
+            .is_err()
+    );
+    assert_eq!(
+        scheduler::RunState::Running
+            .transition(scheduler::RunState::Preempted, scheduler::TestKind::Fuzz),
+        Ok(scheduler::RunState::Preempted)
     );
     assert_eq!(
         scheduler::RunState::Stopping
@@ -272,52 +344,12 @@ fn can_book_enforces_half_open_exclusivity_and_determinism() {
 
     let existing = vec![s2.clone(), cancelled.clone(), other_unit.clone(), s1.clone()];
 
-    let adjacent_after = slot(
-        5,
-        "unit-a",
-        10,
-        scheduler::TestKind::Mutation,
-        300,
-        400,
-        scheduler::SlotStatus::Scheduled,
-    );
-    assert_eq!(scheduler::can_book(&existing, &adjacent_after), Ok(()));
+    assert_eq!(scheduler::can_book(&existing, &candidate("unit-a", 300, 400)), Ok(()));
+    assert_eq!(scheduler::can_book(&existing, &candidate("unit-a", 0, 100)), Ok(()));
+    assert_eq!(scheduler::can_book(&existing, &candidate("unit-c", 100, 300)), Ok(()));
+    assert_eq!(scheduler::can_book(&[cancelled], &candidate("unit-a", 150, 250)), Ok(()));
 
-    let adjacent_before =
-        slot(6, "unit-a", 10, scheduler::TestKind::Fuzz, 0, 100, scheduler::SlotStatus::Scheduled);
-    assert_eq!(scheduler::can_book(&existing, &adjacent_before), Ok(()));
-
-    let different_unit = slot(
-        7,
-        "unit-c",
-        10,
-        scheduler::TestKind::Fuzz,
-        100,
-        300,
-        scheduler::SlotStatus::Scheduled,
-    );
-    assert_eq!(scheduler::can_book(&existing, &different_unit), Ok(()));
-
-    let over_cancelled_only = slot(
-        8,
-        "unit-a",
-        10,
-        scheduler::TestKind::Fuzz,
-        150,
-        250,
-        scheduler::SlotStatus::Scheduled,
-    );
-    assert_eq!(scheduler::can_book(&[cancelled], &over_cancelled_only), Ok(()));
-
-    let overlaps_both = slot(
-        9,
-        "unit-a",
-        10,
-        scheduler::TestKind::Fuzz,
-        150,
-        250,
-        scheduler::SlotStatus::Scheduled,
-    );
+    let overlaps_both = candidate("unit-a", 150, 250);
     let forward = scheduler::can_book(&existing, &overlaps_both).unwrap_err();
     let mut reversed = existing;
     reversed.reverse();
@@ -335,16 +367,7 @@ fn can_book_enforces_half_open_exclusivity_and_determinism() {
         500,
         scheduler::SlotStatus::Completed,
     );
-    let over_completed = slot(
-        11,
-        "unit-a",
-        10,
-        scheduler::TestKind::Fuzz,
-        450,
-        550,
-        scheduler::SlotStatus::Scheduled,
-    );
-    assert!(scheduler::can_book(&[completed], &over_completed).is_err());
+    assert!(scheduler::can_book(&[completed], &candidate("unit-a", 450, 550)).is_err());
 }
 
 #[test]
@@ -458,9 +481,22 @@ fn allocate_fuzz_slices_and_early_crash_redistribution() {
             },
         ]
     );
-    let states: Vec<scheduler::TargetState> = preempted.iter().map(|t| t.state).collect();
-    assert_eq!(scheduler::resolve_fuzz_run_state(&states, true), scheduler::RunState::Preempted);
-    assert_eq!(scheduler::resolve_fuzz_run_state(&states, false), scheduler::RunState::Crashed);
+    let preempted_states: Vec<scheduler::TargetState> = preempted.iter().map(|t| t.state).collect();
+    assert_eq!(
+        scheduler::resolve_fuzz_run_state(&preempted_states, true),
+        scheduler::RunState::Preempted
+    );
+    assert_eq!(
+        scheduler::resolve_fuzz_run_state(&preempted_states, false),
+        scheduler::RunState::Preempted
+    );
+    assert_eq!(
+        scheduler::resolve_fuzz_run_state(
+            &[scheduler::TargetState::Crashed, scheduler::TargetState::Completed],
+            false
+        ),
+        scheduler::RunState::Crashed
+    );
     assert_eq!(
         scheduler::resolve_fuzz_run_state(
             &[scheduler::TargetState::Crashed, scheduler::TargetState::Failed],
@@ -478,8 +514,17 @@ fn allocate_fuzz_slices_and_early_crash_redistribution() {
 }
 
 #[test]
+#[should_panic(expected = "state.is_terminal()")]
+fn resolve_fuzz_run_state_rejects_non_terminal_targets_when_not_preempted() {
+    let _ = scheduler::resolve_fuzz_run_state(
+        &[scheduler::TargetState::Completed, scheduler::TargetState::Running],
+        false,
+    );
+}
+
+#[test]
 fn plan_tick_full_lifecycle_and_adjacent_slot_handoff() {
-    let grace = time::Duration::seconds(60);
+    let grace_period = grace(60);
     let s1 = slot(
         1,
         "unit-a",
@@ -500,23 +545,20 @@ fn plan_tick_full_lifecycle_and_adjacent_slot_handoff() {
     );
     let booked = vec![s1.clone(), s2.clone()];
 
-    assert_eq!(scheduler::plan_tick(ts(999), grace, &booked, &[]), Vec::new());
+    assert_eq!(scheduler::plan_tick(ts(999), grace_period, &booked, &[]), Vec::new());
 
     assert_eq!(
-        scheduler::plan_tick(ts(1000), grace, &booked, &[]),
+        scheduler::plan_tick(ts(1000), grace_period, &booked, &[]),
         vec![scheduler::ScheduleAction::StartSlot(scheduler::SlotId::new(1))]
     );
 
     let mut run1 = scheduler::ActiveRun {
         id: scheduler::RunId::new(100),
-        slot_id: Some(s1.id),
+        origin: scheduler::RunOrigin::Booked { slot_id: s1.id, kind: s1.kind },
         capacity_unit_id: unit("unit-a"),
         project_id: s1.project_id,
-        kind: s1.kind,
-        state: scheduler::RunState::Running,
+        state: scheduler::ActiveRunState::Running { preemption_requested: false },
         window: s1.window,
-        stopping_at: None,
-        preemption_requested: false,
     };
     let booked_after_start = vec![
         slot(
@@ -532,79 +574,110 @@ fn plan_tick_full_lifecycle_and_adjacent_slot_handoff() {
     ];
 
     assert_eq!(
-        scheduler::plan_tick(ts(1939), grace, &booked_after_start, std::slice::from_ref(&run1)),
+        scheduler::plan_tick(
+            ts(1939),
+            grace_period,
+            &booked_after_start,
+            std::slice::from_ref(&run1)
+        ),
         Vec::new()
     );
 
     assert_eq!(
-        scheduler::plan_tick(ts(1940), grace, &booked_after_start, std::slice::from_ref(&run1)),
+        scheduler::plan_tick(
+            ts(1940),
+            grace_period,
+            &booked_after_start,
+            std::slice::from_ref(&run1)
+        ),
         vec![scheduler::ScheduleAction::RequestGracefulStop {
             run_id: run1.id,
             reason: scheduler::StopReason::SlotEnding,
         }]
     );
 
-    run1.state = run1.state.transition(scheduler::RunState::Stopping, run1.kind).unwrap();
-    run1.stopping_at = Some(ts(1940));
+    assert!(run1.run_state().transition(scheduler::RunState::Stopping, run1.kind()).is_ok());
+    run1.state = scheduler::ActiveRunState::Stopping {
+        started_at: ts(1940),
+        reason: scheduler::StopReason::SlotEnding,
+    };
 
     assert_eq!(
-        scheduler::plan_tick(ts(1999), grace, &booked_after_start, std::slice::from_ref(&run1)),
+        scheduler::plan_tick(
+            ts(1999),
+            grace_period,
+            &booked_after_start,
+            std::slice::from_ref(&run1)
+        ),
         Vec::new()
     );
 
     assert_eq!(
-        scheduler::plan_tick(ts(2000), grace, &booked_after_start, std::slice::from_ref(&run1)),
+        scheduler::plan_tick(
+            ts(2000),
+            grace_period,
+            &booked_after_start,
+            std::slice::from_ref(&run1)
+        ),
         vec![scheduler::ScheduleAction::ForceKill {
             run_id: run1.id,
             reason: scheduler::StopReason::SlotEnded,
         }]
     );
 
-    run1.state = run1.state.transition(scheduler::RunState::Incomplete, run1.kind).unwrap();
+    assert!(run1.run_state().transition(scheduler::RunState::Incomplete, run1.kind()).is_ok());
     assert_eq!(
-        scheduler::plan_tick(ts(2000), grace, &booked_after_start, &[run1]),
+        scheduler::plan_tick(ts(2000), grace_period, &booked_after_start, &[]),
         vec![scheduler::ScheduleAction::StartSlot(scheduler::SlotId::new(2))]
     );
 }
 
 #[test]
 fn plan_tick_manual_preemption_respects_grace_and_slot_end() {
-    let grace = time::Duration::seconds(60);
+    let grace_period = grace(60);
     let mut run = scheduler::ActiveRun {
         id: scheduler::RunId::new(7),
-        slot_id: Some(scheduler::SlotId::new(1)),
+        origin: scheduler::RunOrigin::Booked {
+            slot_id: scheduler::SlotId::new(1),
+            kind: scheduler::TestKind::Fuzz,
+        },
         capacity_unit_id: unit("unit-a"),
         project_id: scheduler::ProjectId::new(1),
-        kind: scheduler::TestKind::Fuzz,
-        state: scheduler::RunState::Running,
+        state: scheduler::ActiveRunState::Running { preemption_requested: true },
         window: window(1000, 5000),
-        stopping_at: None,
-        preemption_requested: true,
     };
 
     assert_eq!(
-        scheduler::plan_tick(ts(1500), grace, &[], std::slice::from_ref(&run)),
+        scheduler::plan_tick(ts(1500), grace_period, &[], std::slice::from_ref(&run)),
         vec![scheduler::ScheduleAction::RequestGracefulStop {
             run_id: run.id,
             reason: scheduler::StopReason::ManualPreemption,
         }]
     );
 
-    run.state = scheduler::RunState::Stopping;
-    run.stopping_at = Some(ts(1500));
+    run.state = scheduler::ActiveRunState::Stopping {
+        started_at: ts(1500),
+        reason: scheduler::StopReason::ManualPreemption,
+    };
 
-    assert_eq!(scheduler::plan_tick(ts(1559), grace, &[], std::slice::from_ref(&run)), Vec::new());
     assert_eq!(
-        scheduler::plan_tick(ts(1560), grace, &[], std::slice::from_ref(&run)),
+        scheduler::plan_tick(ts(1559), grace_period, &[], std::slice::from_ref(&run)),
+        Vec::new()
+    );
+    assert_eq!(
+        scheduler::plan_tick(ts(1560), grace_period, &[], std::slice::from_ref(&run)),
         vec![scheduler::ScheduleAction::ForceKill {
             run_id: run.id,
             reason: scheduler::StopReason::ManualPreemption,
         }]
     );
 
-    run.stopping_at = Some(ts(4980));
+    run.state = scheduler::ActiveRunState::Stopping {
+        started_at: ts(4980),
+        reason: scheduler::StopReason::ManualPreemption,
+    };
     assert_eq!(
-        scheduler::plan_tick(ts(5000), grace, &[], &[run]),
+        scheduler::plan_tick(ts(5000), grace_period, &[], &[run]),
         vec![scheduler::ScheduleAction::ForceKill {
             run_id: scheduler::RunId::new(7),
             reason: scheduler::StopReason::SlotEnded,
@@ -614,7 +687,7 @@ fn plan_tick_manual_preemption_respects_grace_and_slot_end() {
 
 #[test]
 fn plan_tick_with_idle_starts_trims_and_preempts_for_booked_slots() {
-    let grace = time::Duration::seconds(60);
+    let grace_period = grace(60);
     let booked_later = slot(
         2,
         "unit-a",
@@ -640,7 +713,7 @@ fn plan_tick_with_idle_starts_trims_and_preempts_for_booked_slots() {
     assert_eq!(
         scheduler::plan_tick_with_idle(
             ts(1000),
-            grace,
+            grace_period,
             std::slice::from_ref(&booked_later),
             &[],
             &[idle_low.clone(), idle_high.clone()],
@@ -654,31 +727,54 @@ fn plan_tick_with_idle_starts_trims_and_preempts_for_booked_slots() {
 
     assert_eq!(
         scheduler::plan_tick_with_idle(
-            ts(1940),
-            grace,
+            ts(1500),
+            grace_period,
             std::slice::from_ref(&booked_later),
             &[],
-            &[idle_low, idle_high],
+            std::slice::from_ref(&idle_high),
+        ),
+        vec![scheduler::ScheduleAction::StartIdle {
+            capacity_unit_id: unit("unit-a"),
+            project_id: scheduler::ProjectId::new(2),
+            window: window(1500, 2000),
+        }]
+    );
+
+    assert_eq!(
+        scheduler::plan_tick_with_idle(
+            ts(1940),
+            grace_period,
+            std::slice::from_ref(&booked_later),
+            &[],
+            &[idle_low, idle_high.clone()],
+        ),
+        Vec::new()
+    );
+
+    assert_eq!(
+        scheduler::plan_tick_with_idle(
+            ts(3940),
+            grace_period,
+            &[],
+            &[],
+            std::slice::from_ref(&idle_high),
         ),
         Vec::new()
     );
 
     let mut idle_run = scheduler::ActiveRun {
         id: scheduler::RunId::new(50),
-        slot_id: None,
+        origin: scheduler::RunOrigin::Idle,
         capacity_unit_id: unit("unit-a"),
         project_id: scheduler::ProjectId::new(2),
-        kind: scheduler::TestKind::Fuzz,
-        state: scheduler::RunState::Running,
+        state: scheduler::ActiveRunState::Running { preemption_requested: false },
         window: window(1000, 4000),
-        stopping_at: None,
-        preemption_requested: false,
     };
 
     assert_eq!(
         scheduler::plan_tick_with_idle(
             ts(1939),
-            grace,
+            grace_period,
             std::slice::from_ref(&booked_later),
             std::slice::from_ref(&idle_run),
             &[],
@@ -689,7 +785,7 @@ fn plan_tick_with_idle_starts_trims_and_preempts_for_booked_slots() {
     assert_eq!(
         scheduler::plan_tick_with_idle(
             ts(1940),
-            grace,
+            grace_period,
             std::slice::from_ref(&booked_later),
             std::slice::from_ref(&idle_run),
             &[],
@@ -700,13 +796,29 @@ fn plan_tick_with_idle_starts_trims_and_preempts_for_booked_slots() {
         }]
     );
 
-    idle_run.state = scheduler::RunState::Stopping;
-    idle_run.stopping_at = Some(ts(1940));
+    idle_run.state = scheduler::ActiveRunState::Stopping {
+        started_at: ts(1940),
+        reason: scheduler::StopReason::BookedSlotPreemption,
+    };
 
     assert_eq!(
         scheduler::plan_tick_with_idle(
             ts(2000),
-            grace,
+            grace_period,
+            &[],
+            std::slice::from_ref(&idle_run),
+            &[],
+        ),
+        vec![scheduler::ScheduleAction::ForceKill {
+            run_id: idle_run.id,
+            reason: scheduler::StopReason::BookedSlotPreemption,
+        }]
+    );
+
+    assert_eq!(
+        scheduler::plan_tick_with_idle(
+            ts(2000),
+            grace_period,
             std::slice::from_ref(&booked_later),
             std::slice::from_ref(&idle_run),
             &[],
@@ -717,9 +829,85 @@ fn plan_tick_with_idle_starts_trims_and_preempts_for_booked_slots() {
         }]
     );
 
-    idle_run.state = scheduler::RunState::Preempted;
+    assert!(
+        idle_run.run_state().transition(scheduler::RunState::Preempted, idle_run.kind()).is_ok()
+    );
     assert_eq!(
-        scheduler::plan_tick_with_idle(ts(2000), grace, &[booked_later], &[idle_run], &[]),
+        scheduler::plan_tick_with_idle(ts(2000), grace_period, &[booked_later], &[], &[]),
         vec![scheduler::ScheduleAction::StartSlot(scheduler::SlotId::new(2))]
     );
+}
+
+#[test]
+fn plan_tick_zero_grace_force_kills_directly_at_slot_end() {
+    let run = scheduler::ActiveRun {
+        id: scheduler::RunId::new(11),
+        origin: scheduler::RunOrigin::Booked {
+            slot_id: scheduler::SlotId::new(1),
+            kind: scheduler::TestKind::Mutation,
+        },
+        capacity_unit_id: unit("unit-a"),
+        project_id: scheduler::ProjectId::new(1),
+        state: scheduler::ActiveRunState::Running { preemption_requested: false },
+        window: window(1000, 2000),
+    };
+
+    assert_eq!(
+        scheduler::plan_tick(
+            ts(1999),
+            scheduler::GracePeriod::ZERO,
+            &[],
+            std::slice::from_ref(&run),
+        ),
+        Vec::new()
+    );
+    assert_eq!(
+        scheduler::plan_tick(
+            ts(2000),
+            scheduler::GracePeriod::ZERO,
+            &[],
+            std::slice::from_ref(&run),
+        ),
+        vec![scheduler::ScheduleAction::ForceKill {
+            run_id: run.id,
+            reason: scheduler::StopReason::SlotEnded,
+        }]
+    );
+    assert_eq!(
+        run.run_state().transition(scheduler::RunState::Incomplete, run.kind()),
+        Ok(scheduler::RunState::Incomplete)
+    );
+}
+
+#[test]
+#[should_panic(expected = "seen_run_ids.insert(run.id)")]
+fn plan_tick_rejects_duplicate_run_ids() {
+    let run = scheduler::ActiveRun {
+        id: scheduler::RunId::new(42),
+        origin: scheduler::RunOrigin::Idle,
+        capacity_unit_id: unit("unit-a"),
+        project_id: scheduler::ProjectId::new(1),
+        state: scheduler::ActiveRunState::Running { preemption_requested: false },
+        window: window(1000, 2000),
+    };
+    let _ = scheduler::plan_tick(ts(1100), grace(60), &[], &[run.clone(), run]);
+}
+
+#[test]
+#[should_panic(expected = "seen.insert(target.target_id)")]
+fn redistribute_after_crash_rejects_duplicate_target_progress() {
+    let target_id = scheduler::TargetId::new(1);
+    let duplicate = [
+        scheduler::FuzzTargetProgress {
+            target_id,
+            state: scheduler::TargetState::Running,
+            elapsed_seconds: 10,
+        },
+        scheduler::FuzzTargetProgress {
+            target_id,
+            state: scheduler::TargetState::Pending,
+            elapsed_seconds: 0,
+        },
+    ];
+    let _ = scheduler::redistribute_after_crash(100, &duplicate, scheduler::TargetId::new(2));
 }
