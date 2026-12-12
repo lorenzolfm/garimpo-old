@@ -54,6 +54,18 @@ pub mod sql_types {
     pub struct Argon2idHash;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "artifact_kind"))]
+    pub struct ArtifactKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "artifact_relative_path"))]
+    pub struct ArtifactRelativePath;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "capacity_unit"))]
+    pub struct CapacityUnit;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "client_address"))]
     pub struct ClientAddress;
 
@@ -84,6 +96,10 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "key_check_blind_index"))]
     pub struct KeyCheckBlindIndex;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "non_empty_text"))]
+    pub struct NonEmptyText;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "non_negative_bigint"))]
@@ -122,6 +138,18 @@ pub mod sql_types {
     pub struct PositiveSmallint;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "project_slug"))]
+    pub struct ProjectSlug;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "run_status"))]
+    pub struct RunStatus;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "run_target_status"))]
+    pub struct RunTargetStatus;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "sealed_admin_log"))]
     pub struct SealedAdminLog;
 
@@ -142,8 +170,20 @@ pub mod sql_types {
     pub struct Sha256;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "slot_status"))]
+    pub struct SlotStatus;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "target_name"))]
+    pub struct TargetName;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "tautology"))]
     pub struct Tautology;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "test_kind"))]
+    pub struct TestKind;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "trace_id"))]
@@ -457,6 +497,136 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::ProjectSlug;
+    use super::sql_types::NonEmptyText;
+
+    projects (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        slug -> ProjectSlug,
+        repo_url -> NonEmptyText,
+        default_branch -> NonEmptyText,
+        config_toml -> Text,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+        archived_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::ArtifactKind;
+    use super::sql_types::ArtifactRelativePath;
+    use super::sql_types::NonNegativeBigint;
+    use super::sql_types::Sha256;
+
+    run_artifacts (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        run_id -> Int8,
+        target_id -> Nullable<Int8>,
+        kind -> ArtifactKind,
+        relative_path -> ArtifactRelativePath,
+        size_bytes -> NonNegativeBigint,
+        sha256 -> Sha256,
+        metadata_json -> Jsonb,
+        acknowledged_at -> Nullable<Timestamptz>,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::RunTargetStatus;
+    use super::sql_types::NonNegativeInteger;
+
+    run_targets (id) {
+        id -> Int8,
+        run_id -> Int8,
+        target_id -> Int8,
+        status -> RunTargetStatus,
+        elapsed_seconds -> NonNegativeInteger,
+        summary_json -> Jsonb,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::TestKind;
+    use super::sql_types::GitCommit;
+    use super::sql_types::RunStatus;
+    use super::sql_types::NonEmptyText;
+
+    runs (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        slot_id -> Nullable<Int8>,
+        project_id -> Int8,
+        kind -> TestKind,
+        commit_sha -> GitCommit,
+        status -> RunStatus,
+        k8s_job_name -> Nullable<NonEmptyText>,
+        started_at -> Nullable<Timestamptz>,
+        stopping_at -> Nullable<Timestamptz>,
+        finished_at -> Nullable<Timestamptz>,
+        summary_json -> Jsonb,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::CapacityUnit;
+    use super::sql_types::TestKind;
+    use super::sql_types::NonEmptyText;
+    use super::sql_types::SlotStatus;
+
+    slots (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        capacity_unit -> CapacityUnit,
+        project_id -> Int8,
+        kind -> TestKind,
+        starts_at -> Timestamptz,
+        ends_at -> Timestamptz,
+        commit_ref -> NonEmptyText,
+        status -> SlotStatus,
+        created_by_admin_user_id -> Int4,
+        created_at -> Timestamptz,
+        cancelled_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::TargetName;
+    use super::sql_types::TestKind;
+    use super::sql_types::NonEmptyText;
+    use super::sql_types::PositiveInteger;
+
+    targets (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        project_id -> Int8,
+        name -> TargetName,
+        kind -> TestKind,
+        image -> NonEmptyText,
+        cpu_millicores -> PositiveInteger,
+        memory_mib -> PositiveInteger,
+        default_duration_seconds -> PositiveInteger,
+        enabled -> Bool,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
 diesel::joinable!(admin_log_answers -> admin_logs (admin_log_id));
 diesel::joinable!(admin_logs -> admin_sessions (admin_session_id));
 diesel::joinable!(admin_passkey_challenges -> admin_users (admin_user_id));
@@ -470,3 +640,10 @@ diesel::joinable!(admin_user_totps -> admin_user_totp_enrolments (enrolment_id))
 diesel::joinable!(admin_user_totps -> admin_users (admin_user_id));
 diesel::joinable!(cron_runs -> crons (key));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
+diesel::joinable!(run_artifacts -> runs (run_id));
+diesel::joinable!(run_targets -> runs (run_id));
+diesel::joinable!(run_targets -> targets (target_id));
+diesel::joinable!(runs -> projects (project_id));
+diesel::joinable!(slots -> admin_users (created_by_admin_user_id));
+diesel::joinable!(slots -> projects (project_id));
+diesel::joinable!(targets -> projects (project_id));

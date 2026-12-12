@@ -1,0 +1,186 @@
+syntax = "proto3";
+package garimpo.v1;
+
+import "garimpo/v1/garimpo.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+service RunsService {
+  rpc TriggerRun(TriggerRunRequest) returns (TriggerRunResponse);
+  rpc CancelRun(CancelRunRequest) returns (CancelRunResponse);
+  rpc ListRuns(ListRunsRequest) returns (ListRunsResponse);
+  rpc GetRun(GetRunRequest) returns (GetRunResponse);
+  rpc ListArtifacts(ListArtifactsRequest) returns (ListArtifactsResponse);
+  rpc AcknowledgeCrash(AcknowledgeCrashRequest) returns (AcknowledgeCrashResponse);
+  rpc WatchRuns(WatchRunsRequest) returns (stream WatchRunsResponse);
+}
+
+enum RunStatus {
+  RUN_STATUS_UNSPECIFIED = 0;
+  RUN_STATUS_SCHEDULED = 1;
+  RUN_STATUS_RUNNING = 2;
+  RUN_STATUS_STOPPING = 3;
+  RUN_STATUS_COMPLETED = 4;
+  RUN_STATUS_CRASHED = 5;
+  RUN_STATUS_INCOMPLETE = 6;
+  RUN_STATUS_PREEMPTED = 7;
+  RUN_STATUS_FAILED = 8;
+}
+
+message RunStatusChoice {
+  oneof status {
+    google.protobuf.Empty scheduled = 1;
+    google.protobuf.Empty running = 2;
+    google.protobuf.Empty stopping = 3;
+    google.protobuf.Empty completed = 4;
+    google.protobuf.Empty crashed = 5;
+    google.protobuf.Empty incomplete = 6;
+    google.protobuf.Empty preempted = 7;
+    google.protobuf.Empty failed = 8;
+  }
+}
+
+enum RunTargetStatus {
+  RUN_TARGET_STATUS_UNSPECIFIED = 0;
+  RUN_TARGET_STATUS_PENDING = 1;
+  RUN_TARGET_STATUS_RUNNING = 2;
+  RUN_TARGET_STATUS_COMPLETED = 3;
+  RUN_TARGET_STATUS_CRASHED = 4;
+  RUN_TARGET_STATUS_PREEMPTED = 5;
+  RUN_TARGET_STATUS_SKIPPED = 6;
+  RUN_TARGET_STATUS_FAILED = 7;
+}
+
+enum ArtifactKind {
+  ARTIFACT_KIND_UNSPECIFIED = 0;
+  ARTIFACT_KIND_CRASH = 1;
+  ARTIFACT_KIND_CORPUS_SUMMARY = 2;
+  ARTIFACT_KIND_MUTATION_REPORT = 3;
+  ARTIFACT_KIND_LOG = 4;
+}
+
+message ArtifactKindChoice {
+  oneof kind {
+    google.protobuf.Empty crash = 1;
+    google.protobuf.Empty corpus_summary = 2;
+    google.protobuf.Empty mutation_report = 3;
+    google.protobuf.Empty log = 4;
+  }
+}
+
+message TriggerRunRequest {
+  string project_public_id = 1;
+  TestKindChoice kind = 2;
+  string commit_sha = 3;
+  optional string slot_public_id = 4;
+}
+
+message TriggerRunResponse {
+  Run run = 1;
+}
+
+message CancelRunRequest {
+  string public_id = 1;
+}
+
+message CancelRunResponse {
+  Run run = 1;
+}
+
+message ListRunsRequest {
+  optional string project_public_id = 1;
+  optional TestKindChoice kind = 2;
+  optional RunStatusChoice status = 3;
+  optional int64 after = 4;
+  optional uint32 limit = 5;
+}
+
+message ListRunsResponse {
+  repeated Run runs = 1;
+  optional int64 next_after = 2;
+}
+
+message GetRunRequest {
+  string public_id = 1;
+}
+
+message GetRunResponse {
+  Run run = 1;
+  repeated RunTarget targets = 2;
+}
+
+message ListArtifactsRequest {
+  string run_public_id = 1;
+  optional ArtifactKindChoice kind = 2;
+  bool unacknowledged_only = 3;
+  optional int64 after = 4;
+  optional uint32 limit = 5;
+}
+
+message ListArtifactsResponse {
+  repeated RunArtifact artifacts = 1;
+  optional int64 next_after = 2;
+}
+
+message AcknowledgeCrashRequest {
+  string artifact_public_id = 1;
+}
+
+message AcknowledgeCrashResponse {
+  RunArtifact artifact = 1;
+}
+
+message WatchRunsRequest {
+  oneof scope {
+    google.protobuf.Empty all = 1;
+    string project_public_id = 2;
+    string run_public_id = 3;
+  }
+}
+
+message WatchRunsResponse {
+  Run run = 1;
+  repeated RunTarget targets = 2;
+}
+
+message Run {
+  string public_id = 1;
+  optional string slot_public_id = 2;
+  string project_public_id = 3;
+  string project_slug = 4;
+  TestKind kind = 5;
+  string commit_sha = 6;
+  RunStatus status = 7;
+  optional string k8s_job_name = 8;
+  google.protobuf.Timestamp started_at = 9;
+  google.protobuf.Timestamp stopping_at = 10;
+  google.protobuf.Timestamp finished_at = 11;
+  string summary_json = 12;
+  google.protobuf.Timestamp created_at = 13;
+}
+
+message RunTarget {
+  string target_public_id = 1;
+  string target_name = 2;
+  RunTargetStatus status = 3;
+  int32 elapsed_seconds = 4;
+  string summary_json = 5;
+}
+
+message RunArtifactTarget {
+  string public_id = 1;
+  string name = 2;
+}
+
+message RunArtifact {
+  string public_id = 1;
+  string run_public_id = 2;
+  RunArtifactTarget target = 3;
+  ArtifactKind kind = 4;
+  string relative_path = 5;
+  int64 size_bytes = 6;
+  bytes sha256 = 7;
+  string metadata_json = 8;
+  google.protobuf.Timestamp acknowledged_at = 9;
+  google.protobuf.Timestamp created_at = 10;
+}

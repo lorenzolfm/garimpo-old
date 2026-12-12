@@ -304,6 +304,101 @@ blind_index_columns! {
         crate::schema::sql_types::AdminRecoveryCodeBlindIndex, "admin_recovery_code_blind_index";
 }
 
+pub const SHA256_BYTES: usize = 32;
+
+const _: () = assert!(SHA256_BYTES == 32);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::Sha256)]
+pub struct Sha256Digest([u8; SHA256_BYTES]);
+
+impl Sha256Digest {
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; SHA256_BYTES] {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for Sha256Digest {
+    type Target = [u8; SHA256_BYTES];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<[u8; SHA256_BYTES]> for Sha256Digest {
+    fn from(bytes: [u8; SHA256_BYTES]) -> Self {
+        Self(bytes)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sha256DigestError(pub usize);
+
+impl std::fmt::Display for Sha256DigestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "is {} bytes, where a sha256 digest is {SHA256_BYTES}", self.0)
+    }
+}
+
+impl std::error::Error for Sha256DigestError {}
+
+impl TryFrom<&[u8]> for Sha256Digest {
+    type Error = Sha256DigestError;
+
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        let array: [u8; SHA256_BYTES] =
+            bytes.try_into().map_err(|_| Sha256DigestError(bytes.len()))?;
+        Ok(Self(array))
+    }
+}
+
+impl TryFrom<Vec<u8>> for Sha256Digest {
+    type Error = Sha256DigestError;
+
+    fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
+        let len = bytes.len();
+        let array: [u8; SHA256_BYTES] = bytes.try_into().map_err(|_| Sha256DigestError(len))?;
+        Ok(Self(array))
+    }
+}
+
+impl diesel::serialize::ToSql<crate::schema::sql_types::Sha256, diesel::pg::Pg> for Sha256Digest {
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
+            self.0.as_slice(),
+            &mut out.reborrow(),
+        )
+    }
+}
+
+impl diesel::deserialize::FromSql<crate::schema::sql_types::Sha256, diesel::pg::Pg>
+    for Sha256Digest
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let bytes: Vec<u8> = diesel::deserialize::FromSql::<
+            diesel::sql_types::Binary,
+            diesel::pg::Pg,
+        >::from_sql(bytes)?;
+        Self::try_from(bytes).map_err(|error| format!("a sha256 that {error}").into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use blind_index::Tag as _;
@@ -438,5 +533,27 @@ mod tests {
             blind_index::AdminEmailLowerBlindIndex::generate(&blind_index::testing::indexes(), "b");
         assert_ne!(crate::types::bytea::BlindIndex::from(&other), stored);
         assert_eq!(format!("{stored:?}"), format!("BlindIndex(AdminEmail, {:?})", tag.as_bytes()));
+    }
+
+    #[test]
+    fn sha256_digest_takes_32_bytes_and_refuses_other_lengths() {
+        let digest = crate::types::bytea::Sha256Digest::from([0xab; 32]);
+        assert_eq!(digest.as_bytes(), &[0xab; 32]);
+        assert_eq!(&*digest, &[0xab; 32]);
+        assert_eq!(crate::types::bytea::Sha256Digest::try_from([0xab; 32].as_slice()), Ok(digest));
+        assert_eq!(crate::types::bytea::Sha256Digest::try_from(vec![0xab; 32]), Ok(digest));
+        for count in [0, 1, 31, 33, 64] {
+            let bytes = vec![0; count];
+            assert_eq!(
+                crate::types::bytea::Sha256Digest::try_from(bytes.as_slice()),
+                Err(crate::types::bytea::Sha256DigestError(count)),
+                "{count}"
+            );
+            assert_eq!(
+                crate::types::bytea::Sha256Digest::try_from(bytes),
+                Err(crate::types::bytea::Sha256DigestError(count)),
+                "{count}"
+            );
+        }
     }
 }

@@ -1,4 +1,15 @@
-#[derive(Debug, Clone, PartialEq)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::NonEmptyText)]
 pub struct NonEmptyText(String);
 
 impl std::ops::Deref for NonEmptyText {
@@ -44,6 +55,32 @@ impl TryFrom<String> for NonEmptyText {
             return Err(NonEmptyTextError::HasNul);
         }
         Ok(Self(text))
+    }
+}
+
+impl diesel::serialize::ToSql<crate::schema::sql_types::NonEmptyText, diesel::pg::Pg>
+    for NonEmptyText
+{
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
+            self.0.as_str(),
+            &mut out.reborrow(),
+        )
+    }
+}
+
+impl diesel::deserialize::FromSql<crate::schema::sql_types::NonEmptyText, diesel::pg::Pg>
+    for NonEmptyText
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let text: String =
+            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
+                bytes,
+            )?;
+        Self::try_from(text).map_err(|error| format!("a non_empty_text that {error}").into())
     }
 }
 

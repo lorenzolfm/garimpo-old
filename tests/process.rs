@@ -14,6 +14,7 @@ mod shutdown;
 mod telemetry;
 
 #[expect(
+    clippy::pedantic,
     clippy::allow_attributes,
     clippy::allow_attributes_without_reason,
     dead_code,
@@ -110,6 +111,9 @@ async fn serves_on_each_socket_until_sigterm() {
         services,
         [
             "garimpo.v1.GarimpoService",
+            "garimpo.v1.ProjectsService",
+            "garimpo.v1.RunsService",
+            "garimpo.v1.SlotsService",
             "grpc.health.v1.Health",
             "grpc.reflection.v1.ServerReflection",
         ],

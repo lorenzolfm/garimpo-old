@@ -1,3 +1,8 @@
+#![expect(
+    dead_code,
+    reason = "domain service requests are stubbed until Wave 2 handlers read their fields"
+)]
+
 pub(crate) trait Whole: Sized {
     type Whole: Send + 'static;
 

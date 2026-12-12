@@ -6,6 +6,7 @@ mod leader;
 mod migrate;
 #[cfg(test)]
 #[expect(
+    clippy::pedantic,
     clippy::allow_attributes,
     clippy::allow_attributes_without_reason,
     dead_code,

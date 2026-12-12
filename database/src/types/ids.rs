@@ -1,7 +1,7 @@
 macro_rules! diesel_ids {
     ($($id:ident($integer:ty) as $sql:ident),+ $(,)?) => {
         $(
-            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+            #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
             #[derive(diesel::expression::AsExpression, diesel::deserialize::FromSqlRow)]
             #[diesel(sql_type = diesel::sql_types::$sql)]
             pub struct $id($integer);
@@ -48,4 +48,10 @@ diesel_ids!(
     AdminLogId(i64) as BigInt,
     AdminPermissionId(i64) as BigInt,
     AdminPasskeyId(i32) as Integer,
+    ProjectId(i64) as BigInt,
+    TargetId(i64) as BigInt,
+    SlotId(i64) as BigInt,
+    RunId(i64) as BigInt,
+    RunTargetId(i64) as BigInt,
+    RunArtifactId(i64) as BigInt,
 );

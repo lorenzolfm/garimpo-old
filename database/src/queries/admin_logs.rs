@@ -96,59 +96,9 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::AdminMethod, diesel::pg:
     }
 }
 
-pub const COMMIT_DIGITS: usize = 40;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
-#[diesel(sql_type = crate::schema::sql_types::GitCommit)]
-pub struct Commit([u8; COMMIT_DIGITS]);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NotACommit;
-
-impl std::fmt::Display for NotACommit {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "a commit is {COMMIT_DIGITS} lowercase hex digits")
-    }
-}
-
-impl std::error::Error for NotACommit {}
-
-impl Commit {
-    pub const fn new(text: &str) -> Result<Self, NotACommit> {
-        if text.len() != COMMIT_DIGITS {
-            return Err(NotACommit);
-        }
-        let Some(digits) = text.as_bytes().first_chunk::<COMMIT_DIGITS>() else {
-            return Err(NotACommit);
-        };
-        let mut index = 0;
-        while index < COMMIT_DIGITS {
-            if !matches!(digits[index], b'0'..=b'9' | b'a'..=b'f') {
-                return Err(NotACommit);
-            }
-            index += 1;
-        }
-        Ok(Self(*digits))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        #[expect(clippy::expect_used, reason = "a commit's digits are ASCII")]
-        std::str::from_utf8(&self.0).expect("a commit's digits are ASCII")
-    }
-}
-
-impl diesel::serialize::ToSql<crate::schema::sql_types::GitCommit, diesel::pg::Pg> for Commit {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.as_str(),
-            &mut out.reborrow(),
-        )
-    }
-}
+pub use crate::types::COMMIT_DIGITS;
+pub use crate::types::Commit;
+pub use crate::types::NotACommit;
 
 pub const TRACE_ID_BYTES: usize = 16;
 
@@ -237,7 +187,7 @@ pub struct NewLog<'a> {
     pub admin_session_id: Option<crate::types::AdminSessionId>,
     pub method: Method,
     pub body: Option<&'a seal::Ciphertext<BodyClass>>,
-    pub commit: Option<Commit>,
+    pub commit: Option<crate::types::Commit>,
     pub trace_id: Option<TraceId>,
 }
 

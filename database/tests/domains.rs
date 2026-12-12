@@ -1052,3 +1052,237 @@ fn a_credential_id_is_one_exactly_when_the_domain_takes_it() {
     )
     .unwrap();
 }
+
+#[test]
+fn project_slug_takes_text_exactly_when_the_domain_does() {
+    let max = database::types::SLUG_SIZE_MAX;
+    let character = proptest::prop_oneof![
+        8 => proptest::char::range('a', 'z'),
+        3 => proptest::char::range('0', '9'),
+        2 => proptest::strategy::Just('-'),
+        2 => proptest::sample::select(vec!['_', 'A', ' ', '.', '\n', 'é', '\0']),
+    ];
+    let length = proptest::prop_oneof![
+        proptest::strategy::Just(0),
+        proptest::strategy::Just(1),
+        proptest::strategy::Just(max),
+        proptest::strategy::Just(max + 1),
+        0..max + 4
+    ];
+    agrees(
+        &length.prop_flat_map(move |length| {
+            proptest::collection::vec(character.clone(), length).prop_map(String::from_iter)
+        }),
+        "SELECT $1::text::project_slug",
+        Clone::clone,
+        |text| database::types::ProjectSlug::try_from(text).is_ok(),
+        |text| match text.len() {
+            0 => "empty",
+            len if len > max => "long",
+            _ if database::types::ProjectSlug::is_valid(text) => "a slug",
+            _ => "invalid format",
+        },
+        &["empty", "long", "a slug", "invalid format"],
+    )
+    .unwrap();
+}
+
+#[test]
+fn capacity_unit_takes_text_exactly_when_the_domain_does() {
+    let max = database::types::SLUG_SIZE_MAX;
+    let character = proptest::prop_oneof![
+        8 => proptest::char::range('a', 'z'),
+        3 => proptest::char::range('0', '9'),
+        2 => proptest::strategy::Just('-'),
+        2 => proptest::sample::select(vec!['_', 'A', ' ', '.', '\n', 'é', '\0']),
+    ];
+    let length = proptest::prop_oneof![
+        proptest::strategy::Just(0),
+        proptest::strategy::Just(1),
+        proptest::strategy::Just(max),
+        proptest::strategy::Just(max + 1),
+        0..max + 4
+    ];
+    agrees(
+        &length.prop_flat_map(move |length| {
+            proptest::collection::vec(character.clone(), length).prop_map(String::from_iter)
+        }),
+        "SELECT $1::text::capacity_unit",
+        Clone::clone,
+        |text| database::types::CapacityUnit::try_from(text).is_ok(),
+        |text| match text.len() {
+            0 => "empty",
+            len if len > max => "long",
+            _ if database::types::CapacityUnit::is_valid(text) => "a capacity unit",
+            _ => "invalid format",
+        },
+        &["empty", "long", "a capacity unit", "invalid format"],
+    )
+    .unwrap();
+}
+
+#[test]
+fn target_name_takes_text_exactly_when_the_domain_does() {
+    let max = database::types::SLUG_SIZE_MAX;
+    let character = proptest::prop_oneof![
+        8 => proptest::char::range('a', 'z'),
+        3 => proptest::char::range('0', '9'),
+        2 => proptest::sample::select(vec!['-', '_']),
+        2 => proptest::sample::select(vec!['A', ' ', '.', '/', '\n', 'é', '\0']),
+    ];
+    let length = proptest::prop_oneof![
+        proptest::strategy::Just(0),
+        proptest::strategy::Just(1),
+        proptest::strategy::Just(max),
+        proptest::strategy::Just(max + 1),
+        0..max + 4
+    ];
+    agrees(
+        &length.prop_flat_map(move |length| {
+            proptest::collection::vec(character.clone(), length).prop_map(String::from_iter)
+        }),
+        "SELECT $1::text::target_name",
+        Clone::clone,
+        |text| database::types::TargetName::try_from(text).is_ok(),
+        |text| match text.len() {
+            0 => "empty",
+            len if len > max => "long",
+            _ if database::types::TargetName::is_valid(text) => "a target name",
+            _ => "invalid format",
+        },
+        &["empty", "long", "a target name", "invalid format"],
+    )
+    .unwrap();
+}
+
+#[test]
+fn artifact_relative_path_takes_text_exactly_when_the_domain_does() {
+    let max = database::types::ARTIFACT_RELATIVE_PATH_SIZE_MAX;
+    let piece = proptest::prop_oneof![
+        6 => proptest::sample::select(vec!["a", "crash-1", "elo", "file.bin", ".hidden", "..."]),
+        2 => proptest::sample::select(vec!["/", "//", ".", "..", r"\", ""]),
+        2 => proptest::sample::select(vec![
+            "\0", "\n", "\r", "\t", "\x7f", "\u{0080}", "\u{009f}", "é",
+        ]),
+    ];
+    let normal = proptest::collection::vec(piece, 0..8).prop_map(|parts| parts.join("/"));
+    let boundary = proptest::prop_oneof![
+        proptest::strategy::Just(String::new()),
+        proptest::strategy::Just("a".repeat(max)),
+        proptest::strategy::Just("a".repeat(max + 1)),
+    ];
+    let strategy = proptest::prop_oneof![5 => normal, 1 => boundary];
+    agrees(
+        &strategy,
+        "SELECT $1::text::artifact_relative_path",
+        Clone::clone,
+        |text| database::types::ArtifactRelativePath::try_from(text).is_ok(),
+        |text| match text.len() {
+            0 => "empty",
+            len if len > max => "long",
+            _ if database::types::ArtifactRelativePath::is_valid(text) => "a safe path",
+            _ => "unsafe path",
+        },
+        &["empty", "long", "a safe path", "unsafe path"],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn domain_enums_match_postgres_pg_enum_labels_exactly() {
+    let (_test_database, client) = setup().await.unwrap();
+    let labels = async |pg_type: &str| {
+        let rows = client
+            .query(
+                "SELECT e.enumlabel
+                   FROM pg_enum e
+                   JOIN pg_type t ON t.oid = e.enumtypid
+                  WHERE t.typname = $1
+                  ORDER BY e.enumsortorder",
+                &[&pg_type],
+            )
+            .await
+            .unwrap();
+        rows.into_iter().map(|row| row.get::<_, String>(0)).collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        labels("test_kind").await,
+        [database::types::TestKind::Fuzz, database::types::TestKind::Mutation]
+            .map(database::types::TestKind::as_str)
+    );
+    assert_eq!(
+        labels("slot_status").await,
+        [
+            database::types::SlotStatus::Scheduled,
+            database::types::SlotStatus::Active,
+            database::types::SlotStatus::Completed,
+            database::types::SlotStatus::Cancelled,
+        ]
+        .map(database::types::SlotStatus::as_str)
+    );
+    assert_eq!(
+        labels("run_status").await,
+        [
+            database::types::RunStatus::Scheduled,
+            database::types::RunStatus::Running,
+            database::types::RunStatus::Stopping,
+            database::types::RunStatus::Completed,
+            database::types::RunStatus::Crashed,
+            database::types::RunStatus::Incomplete,
+            database::types::RunStatus::Preempted,
+            database::types::RunStatus::Failed,
+        ]
+        .map(database::types::RunStatus::as_str)
+    );
+    assert_eq!(
+        labels("run_target_status").await,
+        [
+            database::types::RunTargetStatus::Pending,
+            database::types::RunTargetStatus::Running,
+            database::types::RunTargetStatus::Completed,
+            database::types::RunTargetStatus::Crashed,
+            database::types::RunTargetStatus::Preempted,
+            database::types::RunTargetStatus::Skipped,
+            database::types::RunTargetStatus::Failed,
+        ]
+        .map(database::types::RunTargetStatus::as_str)
+    );
+    assert_eq!(
+        labels("artifact_kind").await,
+        [
+            database::types::ArtifactKind::Crash,
+            database::types::ArtifactKind::CorpusSummary,
+            database::types::ArtifactKind::MutationReport,
+            database::types::ArtifactKind::Log,
+        ]
+        .map(database::types::ArtifactKind::as_str)
+    );
+}
+
+#[test]
+fn sha256_digest_takes_bytes_exactly_when_the_domain_does() {
+    let exact = database::types::SHA256_BYTES;
+    let length = proptest::prop_oneof![
+        3 => proptest::strategy::Just(exact),
+        1 => proptest::strategy::Just(0),
+        1 => proptest::strategy::Just(exact - 1),
+        1 => proptest::strategy::Just(exact + 1),
+        1 => 0..exact + 4
+    ];
+    agrees(
+        &length.prop_flat_map(|length| {
+            proptest::collection::vec(proptest::arbitrary::any::<u8>(), length)
+        }),
+        "SELECT $1::bytea::sha256",
+        Clone::clone,
+        |bytes| database::types::Sha256Digest::try_from(bytes).is_ok(),
+        |bytes| match bytes.len().cmp(&exact) {
+            std::cmp::Ordering::Less => "short",
+            std::cmp::Ordering::Equal => "32 bytes",
+            std::cmp::Ordering::Greater => "long",
+        },
+        &["short", "32 bytes", "long"],
+    )
+    .unwrap();
+}
