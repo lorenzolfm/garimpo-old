@@ -57,6 +57,7 @@
             root = ./.;
             fileset = pkgs.lib.fileset.unions [
               cargoFiles
+              ./examples
               (pkgs.lib.fileset.fileFilter (file: file.name == "clippy.toml") ./.)
             ];
           };
@@ -67,6 +68,7 @@
               cargoFiles
               ./.cargo/config.toml
               ./.config/nextest.toml
+              ./examples
               ./fuzz/corpus
             ];
           };
@@ -216,6 +218,7 @@
             "handlers"
             "keytext"
             "password"
+            "project_config"
             "seal"
             "stop"
             "totp"

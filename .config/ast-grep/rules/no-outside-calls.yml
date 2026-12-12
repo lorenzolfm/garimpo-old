@@ -11,7 +11,7 @@ note: |
   a call outside would be left half made, with no saying whether it was made at all. A handler
   writes an outbox message in its transaction instead, and the outbox makes the call.
   Checked: every source file under `blind_index`, `features`, `handlers`, `keytext`, `password`,
-  `seal`, `stop`, `totp` and `webauthn`.
+  `project_config`, `seal`, `stop`, `totp` and `webauthn`.
   Not checked: `#[cfg(test)]` modules and compile-fail doctest snippets under `*/src/doctests/**`.
   A path starts at `crate`, `self`, an unconditional top-level module this file declares, a type,
   or one of the crates on this rule's list, which make no call outside; a crate added to Cargo.toml
@@ -39,8 +39,9 @@ utils:
       - regex: ^(clippy|rustfmt)$
       - regex: ^(aes_gcm|argon2|axum|base64|blind_index|ctutils|database|ed25519_dalek)$
       - regex: ^(features|getrandom|hmac|indexmap|keytext|opentelemetry|p256|password)$
-      - regex: ^(prost|prost_types|seal|serde|serde_json|sha1|sha2|stop|telemetry|time)$
-      - regex: ^(tokio|tokio_util|tonic|tonic_prost|totp|tower|tracing|uuid|webauthn|zeroize)$
+      - regex: ^(project_config|prost|prost_types|seal|serde|serde_json|sha1|sha2|stop)$
+      - regex: ^(telemetry|time|tokio|tokio_util|toml|tonic|tonic_prost|totp|tower|tracing)$
+      - regex: ^(uuid|webauthn|zeroize)$
   std-forbidden-module:
     regex: ^(env|fs|os|path|process)$
   std-io-forbidden:
@@ -151,6 +152,7 @@ files:
   - handlers/src/**
   - keytext/src/**
   - password/src/**
+  - project_config/src/**
   - seal/src/**
   - stop/src/**
   - totp/src/**

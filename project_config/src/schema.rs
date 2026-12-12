@@ -1,54 +1,229 @@
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ProjectConfig {
-    pub project: ProjectMetadata,
-    pub triggers: TriggerPolicy,
-    pub fuzz_targets: Vec<FuzzTarget>,
-    pub mutation_targets: Vec<MutationTarget>,
+    pub(crate) project: ProjectMetadata,
+    pub(crate) triggers: TriggerPolicy,
+    pub(crate) fuzz_targets: Vec<FuzzTarget>,
+    pub(crate) mutation_targets: Vec<MutationTarget>,
+}
+
+impl ProjectConfig {
+    #[must_use]
+    pub const fn project(&self) -> &ProjectMetadata {
+        &self.project
+    }
+
+    #[must_use]
+    pub const fn triggers(&self) -> &TriggerPolicy {
+        &self.triggers
+    }
+
+    #[must_use]
+    pub fn fuzz_targets(&self) -> &[FuzzTarget] {
+        &self.fuzz_targets
+    }
+
+    #[must_use]
+    pub fn mutation_targets(&self) -> &[MutationTarget] {
+        &self.mutation_targets
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ProjectMetadata {
-    pub slug: String,
-    pub repo_url: String,
-    pub default_branch: String,
-    pub description: Option<String>,
+    pub(crate) slug: String,
+    pub(crate) repo_url: String,
+    pub(crate) default_branch: String,
+    pub(crate) description: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+impl ProjectMetadata {
+    #[must_use]
+    pub fn slug(&self) -> &str {
+        &self.slug
+    }
+
+    #[must_use]
+    pub fn repo_url(&self) -> &str {
+        &self.repo_url
+    }
+
+    #[must_use]
+    pub fn default_branch(&self) -> &str {
+        &self.default_branch
+    }
+
+    #[must_use]
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct TriggerPolicy {
-    pub on_push: bool,
-    pub on_pull_request: bool,
-    pub branches: Vec<String>,
+    pub(crate) on_push: bool,
+    pub(crate) on_pull_request: bool,
+    pub(crate) branches: Vec<String>,
+}
+
+impl TriggerPolicy {
+    #[must_use]
+    pub const fn on_push(&self) -> bool {
+        self.on_push
+    }
+
+    #[must_use]
+    pub const fn on_pull_request(&self) -> bool {
+        self.on_pull_request
+    }
+
+    #[must_use]
+    pub fn branches(&self) -> &[String] {
+        &self.branches
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct FuzzTarget {
-    pub name: String,
-    pub image: String,
-    pub binary: String,
-    pub nix_flake_attr: Option<String>,
-    pub seed_corpus_dir: Option<String>,
-    pub max_len: Option<u32>,
-    pub timeout_seconds: Option<u32>,
-    pub default_duration_seconds: u32,
-    pub cpu_millicores: u32,
-    pub memory_mib: u32,
-    pub idle_eligible: bool,
-    pub stop_on_crash: bool,
+    pub(crate) name: String,
+    pub(crate) image: String,
+    pub(crate) binary: String,
+    pub(crate) nix_flake_attr: Option<String>,
+    pub(crate) seed_corpus_dir: Option<String>,
+    pub(crate) max_len: Option<u32>,
+    pub(crate) timeout_seconds: Option<u32>,
+    pub(crate) default_duration_seconds: u32,
+    pub(crate) cpu_millicores: u32,
+    pub(crate) memory_mib: u32,
+    pub(crate) idle_eligible: bool,
+    pub(crate) stop_on_crash: bool,
+}
+
+impl FuzzTarget {
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    pub fn image(&self) -> &str {
+        &self.image
+    }
+
+    #[must_use]
+    pub fn binary(&self) -> &str {
+        &self.binary
+    }
+
+    #[must_use]
+    pub fn nix_flake_attr(&self) -> Option<&str> {
+        self.nix_flake_attr.as_deref()
+    }
+
+    #[must_use]
+    pub fn seed_corpus_dir(&self) -> Option<&str> {
+        self.seed_corpus_dir.as_deref()
+    }
+
+    #[must_use]
+    pub const fn max_len(&self) -> Option<u32> {
+        self.max_len
+    }
+
+    #[must_use]
+    pub const fn timeout_seconds(&self) -> Option<u32> {
+        self.timeout_seconds
+    }
+
+    #[must_use]
+    pub const fn default_duration_seconds(&self) -> u32 {
+        self.default_duration_seconds
+    }
+
+    #[must_use]
+    pub const fn cpu_millicores(&self) -> u32 {
+        self.cpu_millicores
+    }
+
+    #[must_use]
+    pub const fn memory_mib(&self) -> u32 {
+        self.memory_mib
+    }
+
+    #[must_use]
+    pub const fn idle_eligible(&self) -> bool {
+        self.idle_eligible
+    }
+
+    #[must_use]
+    pub const fn stop_on_crash(&self) -> bool {
+        self.stop_on_crash
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct MutationTarget {
-    pub name: String,
-    pub image: String,
-    pub nix_flake_attr: Option<String>,
-    pub tool: MutationTool,
-    pub package: Option<String>,
-    pub scope: Vec<String>,
-    pub default_duration_seconds: u32,
-    pub default_overrun_policy: OverrunPolicy,
-    pub cpu_millicores: u32,
-    pub memory_mib: u32,
+    pub(crate) name: String,
+    pub(crate) image: String,
+    pub(crate) nix_flake_attr: Option<String>,
+    pub(crate) tool: MutationTool,
+    pub(crate) package: Option<String>,
+    pub(crate) scope: Vec<String>,
+    pub(crate) default_duration_seconds: u32,
+    pub(crate) default_overrun_policy: OverrunPolicy,
+    pub(crate) cpu_millicores: u32,
+    pub(crate) memory_mib: u32,
+}
+
+impl MutationTarget {
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    pub fn image(&self) -> &str {
+        &self.image
+    }
+
+    #[must_use]
+    pub fn nix_flake_attr(&self) -> Option<&str> {
+        self.nix_flake_attr.as_deref()
+    }
+
+    #[must_use]
+    pub const fn tool(&self) -> MutationTool {
+        self.tool
+    }
+
+    #[must_use]
+    pub fn package(&self) -> Option<&str> {
+        self.package.as_deref()
+    }
+
+    #[must_use]
+    pub fn scope(&self) -> &[String] {
+        &self.scope
+    }
+
+    #[must_use]
+    pub const fn default_duration_seconds(&self) -> u32 {
+        self.default_duration_seconds
+    }
+
+    #[must_use]
+    pub const fn default_overrun_policy(&self) -> OverrunPolicy {
+        self.default_overrun_policy
+    }
+
+    #[must_use]
+    pub const fn cpu_millicores(&self) -> u32 {
+        self.cpu_millicores
+    }
+
+    #[must_use]
+    pub const fn memory_mib(&self) -> u32 {
+        self.memory_mib
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]

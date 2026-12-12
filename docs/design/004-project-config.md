@@ -77,16 +77,18 @@ CI pipeline (for example, `lorenzolfm/elo` builds `.#elo-fuzz-image` via `nix bu
 ## 5. `garimpo.toml` Schema Reference
 
 All tables enforce `#[serde(deny_unknown_fields)]` so typos are rejected at import time. The
-`project_config` crate performs zero outside I/O (`project_config::parse(&str)`).
+`project_config` crate performs zero outside I/O (`project_config::parse(&str)`), caps manifest
+size at `262_144` bytes (256 KiB), and exposes parsed configs through read-only accessors so
+validated invariants cannot be broken after construction.
 
 ### `[project]` (required)
 
 | Field | Type | Constraints |
 | --- | --- | --- |
 | `slug` | `string` | Required. Kebab-case `[a-z0-9-]`, `1..=64` chars, no `--`. |
-| `repo_url` | `string` | Required. `https://` URL with host, `<= 2048` chars. |
-| `default_branch` | `string` | Required. Non-empty, `1..=255` chars, no whitespace or `..`. |
-| `description` | `string` | Optional. Non-blank if present, `<= 512` chars. |
+| `repo_url` | `string` | Required. `https://` URL, valid host/port, no `?`/`#`, `<= 2048` B. |
+| `default_branch` | `string` | Required. Git branch, `1..=255` B; no `-` start/`..`/`@{`/`.lock`. |
+| `description` | `string` | Optional. Non-blank if present, `<= 512` bytes, no control chars. |
 
 ### `[triggers]` (optional)
 
@@ -98,15 +100,15 @@ All tables enforce `#[serde(deny_unknown_fields)]` so typos are rejected at impo
 
 When `on_push = true` and `branches` is empty, push triggers apply only to `project.default_branch`.
 
-### `[[fuzz_targets]]` (zero or more; total targets across fuzz + mutation must be `>= 1`)
+### `[[fuzz_targets]]` (zero or more; total targets across fuzz + mutation must be `1..=128`)
 
 | Field | Type | Constraints |
 | --- | --- | --- |
 | `name` | `string` | Required. `[a-z][a-z0-9_-]*`, `1..=64` chars, unique. |
-| `image` | `string` | Required. Valid OCI ref (`<= 512` chars, no scheme). |
-| `binary` | `string` | Required. Absolute container path, `2..=512` chars, no `..`. |
-| `nix_flake_attr` | `string` | Optional. Non-empty flake attr (`<= 256` chars). |
-| `seed_corpus_dir` | `string` | Optional. Absolute container path, `2..=512` chars, no `..`. |
+| `image` | `string` | Required. Valid OCI ref with tag or digest (`<= 512` bytes, no scheme). |
+| `binary` | `string` | Required. Absolute container path, `2..=512` bytes, no `..`. |
+| `nix_flake_attr` | `string` | Optional. Dot-separated `[A-Za-z0-9_][A-Za-z0-9_-]*` (`<= 256` B). |
+| `seed_corpus_dir` | `string` | Optional. Absolute container path, `2..=512` bytes, no `..`. |
 | `max_len` | `u32` | Optional. LibFuzzer `-max_len` in bytes, `1..=16_777_216`. |
 | `timeout_seconds` | `u32` | Optional. LibFuzzer `-timeout` in seconds, `1..=3_600`. |
 | `default_duration_seconds` | `u32` | Required. `10..=86_400` seconds. |
@@ -115,16 +117,16 @@ When `on_push = true` and `branches` is empty, push triggers apply only to `proj
 | `idle_eligible` | `bool` | Optional, defaults to `false`. |
 | `stop_on_crash` | `bool` | Optional, defaults to `true`. |
 
-### `[[mutation_targets]]` (zero or more; total targets across fuzz + mutation must be `>= 1`)
+### `[[mutation_targets]]` (zero or more; total targets across fuzz + mutation must be `1..=128`)
 
 | Field | Type | Constraints |
 | --- | --- | --- |
 | `name` | `string` | Required. Same rules as `fuzz_targets.name`; unique. |
-| `image` | `string` | Required. Valid OCI image reference (`<= 512` chars). |
-| `nix_flake_attr` | `string` | Optional. Non-empty flake attr (`<= 256` chars). |
+| `image` | `string` | Required. Valid OCI image ref with tag or digest (`<= 512` bytes). |
+| `nix_flake_attr` | `string` | Optional. Dot-separated `[A-Za-z0-9_][A-Za-z0-9_-]*` (`<= 256` B). |
 | `tool` | `string` | Required. Currently `cargo_mutants`. |
 | `package` | `string` | Optional. Valid Cargo package name (`1..=64` chars). |
-| `scope` | `list<string>` | Optional, defaults to `[]`. Max 64 args, `<= 256` chars. |
+| `scope` | `list<string>` | Optional, defaults to `[]`. Max 64 non-blank args, `<= 256` bytes. |
 | `default_duration_seconds` | `u32` | Required. `10..=86_400` seconds. |
 | `default_overrun_policy` | `string` | Required. `kill_at_end`, `allow_overrun`, or `push_next`. |
 | `cpu_millicores` | `u32` | Required. `100..=16_000` millicores. |
@@ -133,9 +135,9 @@ When `on_push = true` and `branches` is empty, push triggers apply only to `proj
 ### Cross-Field Invariants
 
 - Target names must be unique across the combined set of `fuzz_targets` and `mutation_targets`.
-- A manifest must declare at least one fuzz target or one mutation target.
-- Semantic validation collects and returns every `ValidationError` found in a single pass so
-  operators can fix all schema issues at once.
+- A manifest must declare between `1` and `128` total targets across fuzz and mutation entries.
+- Semantic validation collects and returns every `ValidationError` found in a single pass inside a
+  non-empty `ParseError` so operators can fix all schema issues at once.
 
 ## 6. Worked Example: `lorenzolfm/elo`
 
