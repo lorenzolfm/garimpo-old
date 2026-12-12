@@ -7,7 +7,10 @@ import {
   Metadata,
   type ServiceError,
   credentials,
+  status as grpcStatus,
 } from "@grpc/grpc-js";
+
+export { grpcStatus as GrpcStatus };
 
 const CHANNEL_OPTIONS = {
   "grpc.keepalive_time_ms": 60_000,
@@ -38,6 +41,85 @@ export function admin(): AdminServiceClient {
     );
   }
   return adminClient;
+}
+
+export function authMetadata(token: string): Metadata {
+  const metadata = new Metadata();
+  metadata.set("authorization", `Bearer ${token}`);
+  return metadata;
+}
+
+export function isServiceError(error: unknown): error is ServiceError {
+  return (
+    error instanceof Error && "code" in error && typeof (error as ServiceError).code === "number"
+  );
+}
+
+export interface GrpcErrorInfo {
+  code: grpcStatus;
+  message: string;
+  isUnauthenticated: boolean;
+  isPermissionDenied: boolean;
+  isUnavailable: boolean;
+  isFailedPrecondition: boolean;
+  isInvalidArgument: boolean;
+  isAlreadyExists: boolean;
+  isNotFound: boolean;
+}
+
+export function describeGrpcError(error: unknown): GrpcErrorInfo {
+  if (isServiceError(error)) {
+    const code = error.code;
+    const message = error.details || error.message || "gRPC request failed";
+    return {
+      code,
+      message,
+      isUnauthenticated: code === grpcStatus.UNAUTHENTICATED,
+      isPermissionDenied: code === grpcStatus.PERMISSION_DENIED,
+      isUnavailable: code === grpcStatus.UNAVAILABLE || code === grpcStatus.DEADLINE_EXCEEDED,
+      isFailedPrecondition: code === grpcStatus.FAILED_PRECONDITION,
+      isInvalidArgument: code === grpcStatus.INVALID_ARGUMENT,
+      isAlreadyExists: code === grpcStatus.ALREADY_EXISTS,
+      isNotFound: code === grpcStatus.NOT_FOUND,
+    };
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return {
+    code: grpcStatus.UNKNOWN,
+    message,
+    isUnauthenticated: false,
+    isPermissionDenied: false,
+    isUnavailable: false,
+    isFailedPrecondition: false,
+    isInvalidArgument: false,
+    isAlreadyExists: false,
+    isNotFound: false,
+  };
+}
+
+export function grpcStatusToHttp(code: grpcStatus): number {
+  switch (code) {
+    case grpcStatus.INVALID_ARGUMENT:
+      return 400;
+    case grpcStatus.UNAUTHENTICATED:
+      return 401;
+    case grpcStatus.PERMISSION_DENIED:
+      return 403;
+    case grpcStatus.NOT_FOUND:
+      return 404;
+    case grpcStatus.ALREADY_EXISTS:
+    case grpcStatus.ABORTED:
+      return 409;
+    case grpcStatus.FAILED_PRECONDITION:
+      return 412;
+    case grpcStatus.RESOURCE_EXHAUSTED:
+      return 429;
+    case grpcStatus.UNAVAILABLE:
+    case grpcStatus.DEADLINE_EXCEEDED:
+      return 503;
+    default:
+      return 500;
+  }
 }
 
 type UnaryMethod<Req, Res> = (

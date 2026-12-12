@@ -1,0 +1,129 @@
+export interface PasskeyCreateOptions {
+  challenge: string;
+  relyingPartyId: string;
+  userHandle: string;
+  userName: string;
+  excludedCredentialIds: string[];
+  algorithms: number[];
+  timeoutMilliseconds: number;
+  residentKeyRequired: boolean;
+}
+
+export interface PasskeyRegistrationPayload {
+  challenge: string;
+  clientDataJson: string;
+  attestationObject: string;
+}
+
+export interface PasskeyAssertOptions {
+  challenge: string;
+  relyingPartyId: string;
+  allowedCredentialIds?: string[];
+  timeoutMilliseconds: number;
+}
+
+export interface PasskeyAssertionPayload {
+  challenge: string;
+  credentialId: string;
+  clientDataJson: string;
+  authenticatorData: string;
+  signature: string;
+  userHandle?: string;
+}
+
+export function isWebAuthnSupported(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.PublicKeyCredential !== "undefined" &&
+    typeof navigator !== "undefined" &&
+    typeof navigator.credentials !== "undefined"
+  );
+}
+
+export function base64UrlToArrayBuffer(encoded: string): ArrayBuffer {
+  const base64 = encoded.replace(/-/g, "+").replace(/_/g, "/");
+  const padding = (4 - (base64.length % 4)) % 4;
+  const binary = atob(base64 + "=".repeat(padding));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+export function arrayBufferToBase64Url(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+export async function createPasskeyCredential(
+  options: PasskeyCreateOptions,
+): Promise<PasskeyRegistrationPayload> {
+  const credential = await navigator.credentials.create({
+    publicKey: {
+      challenge: base64UrlToArrayBuffer(options.challenge),
+      rp: {
+        id: options.relyingPartyId,
+        name: "garimpo",
+      },
+      user: {
+        id: base64UrlToArrayBuffer(options.userHandle),
+        name: options.userName,
+        displayName: options.userName,
+      },
+      pubKeyCredParams: options.algorithms.map((alg) => ({ type: "public-key", alg })),
+      excludeCredentials: options.excludedCredentialIds.map((id) => ({
+        type: "public-key",
+        id: base64UrlToArrayBuffer(id),
+      })),
+      timeout: options.timeoutMilliseconds,
+      authenticatorSelection: {
+        residentKey: options.residentKeyRequired ? "required" : "preferred",
+        userVerification: "required",
+      },
+      attestation: "none",
+    },
+  });
+  if (!(credential instanceof PublicKeyCredential)) {
+    throw new Error("Passkey registration was cancelled.");
+  }
+  const response = credential.response as AuthenticatorAttestationResponse;
+  return {
+    challenge: options.challenge,
+    clientDataJson: arrayBufferToBase64Url(response.clientDataJSON),
+    attestationObject: arrayBufferToBase64Url(response.attestationObject),
+  };
+}
+
+export async function getPasskeyAssertion(
+  options: PasskeyAssertOptions,
+): Promise<PasskeyAssertionPayload> {
+  const credential = await navigator.credentials.get({
+    publicKey: {
+      challenge: base64UrlToArrayBuffer(options.challenge),
+      rpId: options.relyingPartyId,
+      allowCredentials: options.allowedCredentialIds?.map((id) => ({
+        type: "public-key",
+        id: base64UrlToArrayBuffer(id),
+      })),
+      timeout: options.timeoutMilliseconds,
+      userVerification: "required",
+    },
+  });
+  if (!(credential instanceof PublicKeyCredential)) {
+    throw new Error("Passkey verification was cancelled.");
+  }
+  const response = credential.response as AuthenticatorAssertionResponse;
+  return {
+    challenge: options.challenge,
+    credentialId: arrayBufferToBase64Url(credential.rawId),
+    clientDataJson: arrayBufferToBase64Url(response.clientDataJSON),
+    authenticatorData: arrayBufferToBase64Url(response.authenticatorData),
+    signature: arrayBufferToBase64Url(response.signature),
+    userHandle: response.userHandle ? arrayBufferToBase64Url(response.userHandle) : undefined,
+  };
+}
