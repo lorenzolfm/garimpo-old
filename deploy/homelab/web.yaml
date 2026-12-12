@@ -1,0 +1,98 @@
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: garimpo-web
+  namespace: default
+  labels:
+    app: garimpo-web
+spec:
+  type: ClusterIP
+  selector:
+    app: garimpo-web
+  ports:
+    - name: http
+      protocol: TCP
+      port: 3000
+      targetPort: 3000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: garimpo-web
+  namespace: default
+  labels:
+    app: garimpo-web
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: garimpo-web
+  template:
+    metadata:
+      labels:
+        app: garimpo-web
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: homelab-2
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: garimpo-web
+          image: ghcr.io/lorenzolfm/garimpo-web:main
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 3000
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 3000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 3000
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 25m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          env:
+            - name: GARIMPO_GRPC_URL
+              value: "garimpo:50051"
+            - name: GARIMPO_ADMIN_GRPC_URL
+              value: "garimpo:50052"
+            - name: ORIGIN
+              value: "https://garimpo.tail174781.ts.net"
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi

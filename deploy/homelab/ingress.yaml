@@ -1,0 +1,16 @@
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: tailscale-garimpo
+  namespace: default
+spec:
+  defaultBackend:
+    service:
+      name: garimpo-web
+      port:
+        number: 3000
+  ingressClassName: tailscale
+  tls:
+    - hosts:
+        - garimpo.tail174781.ts.net

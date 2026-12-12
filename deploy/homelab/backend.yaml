@@ -1,0 +1,162 @@
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: garimpo
+  namespace: default
+  labels:
+    app: garimpo
+spec:
+  type: ClusterIP
+  selector:
+    app: garimpo
+  ports:
+    - name: grpc
+      protocol: TCP
+      port: 50051
+      targetPort: 50051
+    - name: admin-grpc
+      protocol: TCP
+      port: 50052
+      targetPort: 50052
+    - name: http
+      protocol: TCP
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: garimpo
+  namespace: default
+  labels:
+    app: garimpo
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: garimpo
+  template:
+    metadata:
+      labels:
+        app: garimpo
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: homelab-2
+      serviceAccountName: garimpo
+      automountServiceAccountToken: true
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: garimpo
+          image: ghcr.io/lorenzolfm/garimpo:main
+          imagePullPolicy: Always
+          ports:
+            - name: grpc
+              containerPort: 50051
+            - name: admin-grpc
+              containerPort: 50052
+            - name: http
+              containerPort: 8080
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 18
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          env:
+            - name: GRPC_SOCKET
+              value: "0.0.0.0:50051"
+            - name: REST_SOCKET
+              value: "0.0.0.0:8080"
+            - name: ADMIN_GRPC_SOCKET
+              value: "0.0.0.0:50052"
+            - name: ADMIN_HASHER_SLOTS
+              value: "2"
+            - name: ADMIN_ERROR_FLOOR_MILLIS
+              value: "1000"
+            - name: TRUSTED_PROXIES
+              value: "none"
+            - name: WEBAUTHN_RELYING_PARTY_ID
+              value: "garimpo.tail174781.ts.net"
+            - name: WEBAUTHN_ORIGIN
+              value: "https://garimpo.tail174781.ts.net"
+            - name: DRAIN_SECONDS
+              value: "4"
+            - name: MIGRATE_WAIT_SECONDS
+              value: "60"
+            - name: RUST_LOG
+              value: "info"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: garimpo-secrets
+                  key: DATABASE_URL
+            - name: CIPHER_KEY_SENSITIVE
+              valueFrom:
+                secretKeyRef:
+                  name: garimpo-secrets
+                  key: CIPHER_KEY_SENSITIVE
+            - name: CIPHER_KEY_REGULAR
+              valueFrom:
+                secretKeyRef:
+                  name: garimpo-secrets
+                  key: CIPHER_KEY_REGULAR
+            - name: CIPHER_KEY_TOTP
+              valueFrom:
+                secretKeyRef:
+                  name: garimpo-secrets
+                  key: CIPHER_KEY_TOTP
+            - name: CIPHER_KEY_ADMIN_LOG
+              valueFrom:
+                secretKeyRef:
+                  name: garimpo-secrets
+                  key: CIPHER_KEY_ADMIN_LOG
+            - name: BLIND_INDEX_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: garimpo-secrets
+                  key: BLIND_INDEX_KEY
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: garimpo-data
