@@ -4,6 +4,8 @@ use tokio::io::AsyncWriteExt as _;
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 
+const HEADER_BYTES_MAX: usize = 64 * 1024;
+
 const TEST_CA_PEM: &str = concat!(
     "-----BEGIN CERTIFICATE-----\n",
     "MIIBiTCCAS+gAwIBAgIUQpaTt9TtPNB1OEMp5BNFKQkzlcowCgYIKoZIzj0EAwIw\n",
@@ -37,8 +39,11 @@ async fn read_http_request(
     let mut raw = Vec::new();
     let mut byte = [0u8; 1];
     while !raw.ends_with(b"\r\n\r\n") {
+        if raw.len() >= HEADER_BYTES_MAX {
+            return Err("HTTP request headers exceeded limit".into());
+        }
         let count = stream.read_exact(&mut byte).await?;
-        debug_assert_eq!(count, 1);
+        assert_eq!(count, 1);
         raw.push(byte[0]);
     }
     let header_text = String::from_utf8(raw)?;
@@ -66,7 +71,7 @@ async fn read_http_request(
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
         let read_bytes = stream.read_exact(&mut body).await?;
-        debug_assert_eq!(read_bytes, content_length);
+        assert_eq!(read_bytes, content_length);
     }
     Ok(RecordedRequest { method, path, headers, body })
 }
@@ -88,6 +93,7 @@ async fn spawn_mock_k8s(
             let reason = match reply.status {
                 200 => "OK",
                 201 => "Created",
+                403 => "Forbidden",
                 404 => "Not Found",
                 _ => "Error",
             };
@@ -113,6 +119,13 @@ async fn spawn_mock_k8s(
     Ok((addr, task))
 }
 
+const fn nonzero(value: u32) -> std::num::NonZeroU32 {
+    match std::num::NonZeroU32::new(value) {
+        Some(non_zero) => non_zero,
+        None => unreachable!(),
+    }
+}
+
 fn sample_k8s_spec() -> runner::RunSpec {
     runner::RunSpec {
         run_id: uuid::Uuid::from_u128(0x0193_a1b2_c3d4_7000_8000_0123_4567_89ab),
@@ -124,9 +137,9 @@ fn sample_k8s_spec() -> runner::RunSpec {
         args: vec!["3600".to_owned()],
         env: std::collections::BTreeMap::new(),
         commit_ref: "main".to_owned(),
-        cpu_millicores: 2_000,
-        memory_mib: 3_072,
-        deadline_seconds: 3_600,
+        cpu_millicores: nonzero(2_000),
+        memory_mib: nonzero(3_072),
+        deadline_seconds: nonzero(3_600),
         data_mount_path: "/data".to_owned(),
     }
 }
@@ -195,7 +208,7 @@ async fn k8s_client_drives_full_submit_poll_logs_and_cancel_lifecycle() {
         ..runner::K8sRunnerConfig::default()
     };
     let client = runner::K8sClient::new_http(
-        addr.ip().to_string(),
+        &addr.ip().to_string(),
         addr.port(),
         "sa-jwt-123".to_owned(),
         config,
@@ -223,6 +236,7 @@ async fn k8s_client_drives_full_submit_poll_logs_and_cancel_lifecycle() {
             request.headers.get("authorization").map(String::as_str),
             Some("Bearer sa-jwt-123"),
         );
+        assert_eq!(request.headers.get("connection").map(String::as_str), Some("close"));
     }
 
     assert_eq!(recorded[0].method, "POST");
@@ -230,6 +244,7 @@ async fn k8s_client_drives_full_submit_poll_logs_and_cancel_lifecycle() {
     let submitted: serde_json::Value = serde_json::from_slice(&recorded[0].body).unwrap();
     assert_eq!(submitted["spec"]["backoffLimit"], 0);
     assert_eq!(submitted["spec"]["template"]["spec"]["automountServiceAccountToken"], false);
+    assert_eq!(submitted["spec"]["template"]["spec"]["enableServiceLinks"], false);
     let container_security =
         &submitted["spec"]["template"]["spec"]["containers"][0]["securityContext"];
     assert_eq!(container_security["readOnlyRootFilesystem"], true);
@@ -305,7 +320,7 @@ async fn k8s_client_maps_deadline_exceeded_and_pod_termination_failure() {
 
     let (addr, server) = spawn_mock_k8s(replies).await.unwrap();
     let client = runner::K8sClient::new_http(
-        addr.ip().to_string(),
+        &addr.ip().to_string(),
         addr.port(),
         "sa-jwt".to_owned(),
         runner::K8sRunnerConfig::default(),
@@ -321,6 +336,69 @@ async fn k8s_client_maps_deadline_exceeded_and_pod_termination_failure() {
     assert_eq!(recorded.len(), 3);
 }
 
+#[tokio::test]
+async fn k8s_client_rejects_path_traversal_pod_name_and_propagates_pod_list_errors() {
+    let spec = sample_k8s_spec();
+    let handle = runner::JobHandle::for_run(spec.run_id);
+
+    let replies = vec![
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({
+                "items": [{
+                    "metadata": { "name": "../../secrets/db-creds?x=" },
+                    "status": { "phase": "Running" }
+                }]
+            })
+            .to_string(),
+        },
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({ "status": { "active": 1 } }).to_string(),
+        },
+        MockReply {
+            status: 403,
+            content_type: "application/json",
+            body: serde_json::json!({
+                "reason": "Forbidden",
+                "message": "pods is forbidden"
+            })
+            .to_string(),
+        },
+        MockReply {
+            status: 201,
+            content_type: "application/json",
+            body: serde_json::json!({ "metadata": { "name": "different-job" } }).to_string(),
+        },
+    ];
+
+    let (addr, server) = spawn_mock_k8s(replies).await.unwrap();
+    let client = runner::K8sClient::new_http(
+        &addr.ip().to_string(),
+        addr.port(),
+        "sa-jwt".to_owned(),
+        runner::K8sRunnerConfig::default(),
+    )
+    .unwrap();
+
+    let log_err = client.read_logs(&handle, 0, 100).await.unwrap_err();
+    assert!(matches!(log_err, runner::RunnerError::Parse { .. }), "{log_err:?}");
+
+    let poll_err = client.poll(&handle).await.unwrap_err();
+    assert!(
+        matches!(poll_err, runner::RunnerError::KubernetesApi { status: 403, .. }),
+        "{poll_err:?}",
+    );
+
+    let submit_err = client.submit(&spec).await.unwrap_err();
+    assert!(matches!(submit_err, runner::RunnerError::Parse { .. }), "{submit_err:?}");
+
+    let recorded = server.await.unwrap().unwrap();
+    assert_eq!(recorded.len(), 4);
+}
+
 #[test]
 fn k8s_client_loads_service_account_dir_with_ca_token_and_namespace() {
     let dir =
@@ -331,7 +409,7 @@ fn k8s_client_loads_service_account_dir_with_ca_token_and_namespace() {
     std::fs::write(dir.join("namespace"), "garimpo-prod\n").unwrap();
 
     let client = runner::K8sClient::from_service_account_dir(
-        "10.96.0.1".to_owned(),
+        "10.96.0.1",
         443,
         &dir,
         runner::K8sRunnerConfig::default(),
@@ -342,6 +420,16 @@ fn k8s_client_loads_service_account_dir_with_ca_token_and_namespace() {
     let debug = format!("{client:?}");
     assert!(!debug.contains("eyJhbGciOiJSUzI1NiJ9"));
     assert!(debug.contains("REDACTED"));
+    assert!(client.with_request_timeout(std::time::Duration::ZERO).is_err());
+
+    std::fs::write(dir.join("namespace"), "   \n").unwrap();
+    let empty_ns = runner::K8sClient::from_service_account_dir(
+        "10.96.0.1",
+        443,
+        &dir,
+        runner::K8sRunnerConfig::default(),
+    );
+    assert!(empty_ns.is_err());
 
     let removed = std::fs::remove_dir_all(&dir);
     drop(removed);

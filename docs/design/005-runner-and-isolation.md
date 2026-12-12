@@ -84,7 +84,9 @@ Every generated `batch/v1` `Job` enforces the following invariants (verified by 
    `sizeLimit`.
 3. **No privilege escalation or capabilities:** `allowPrivilegeEscalation: false`,
    `capabilities.drop: ["ALL"]`, `seccompProfile.type: RuntimeDefault`.
-4. **No Kubernetes API credentials:** `automountServiceAccountToken: false`.
+4. **No Kubernetes API credentials or service links:** `automountServiceAccountToken: false` and
+   `enableServiceLinks: false` (prevents injecting cluster service host/port env vars into job
+   Pods).
 5. **Bounded execution and zero retries:** `backoffLimit: 0`, `restartPolicy: Never`,
    `activeDeadlineSeconds` set from the run's configured deadline, and `ttlSecondsAfterFinished`
    for automatic Job/Pod garbage collection.
@@ -136,4 +138,5 @@ without a Kubernetes cluster, the `runner` crate also ships `runner::local::Loca
   reads via `Runner::read_logs`.
 - Enforces `deadline_seconds`, bounded concurrent slots, and clean kill-and-reap cancellation.
 - **Not for production use:** `LocalRunner` provides directory/env hygiene only, not container,
-  seccomp, cgroup, or network isolation.
+  process-group, seccomp, cgroup, or network isolation (cancellation kills the direct child
+  process only).

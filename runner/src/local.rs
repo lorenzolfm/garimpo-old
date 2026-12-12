@@ -2,6 +2,9 @@ use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncSeekExt as _;
 
 const DEFAULT_LOCAL_PATH: &str = "/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin";
+const RETAINED_TERMINAL_JOBS_MAX: usize = 1_024;
+
+const _: () = assert!(RETAINED_TERMINAL_JOBS_MAX > 0);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalRunnerConfig {
@@ -21,31 +24,102 @@ impl LocalRunnerConfig {
     }
 
     pub fn validate(&self) -> Result<(), crate::error::RunnerError> {
-        self.budget.validate()?;
         if self.base_dir.as_os_str().is_empty() {
             return Err(crate::error::RunnerError::InvalidConfig {
                 field: "base_dir",
                 reason: "must not be empty".to_owned(),
             });
         }
+        if let Some(path) = &self.path
+            && path.contains('\0')
+        {
+            return Err(crate::error::RunnerError::InvalidConfig {
+                field: "path",
+                reason: "must not contain NUL bytes".to_owned(),
+            });
+        }
         Ok(())
     }
 }
 
+enum LocalJobLifecycle {
+    Spawning { cancel_requested: bool },
+    Running { cancel_tx: tokio::sync::oneshot::Sender<()> },
+    Cancelling,
+    Terminal(crate::spec::JobState),
+}
+
+impl LocalJobLifecycle {
+    const fn is_terminal(&self) -> bool {
+        matches!(self, Self::Terminal(_))
+    }
+
+    const fn is_spawning(&self) -> bool {
+        matches!(self, Self::Spawning { .. })
+    }
+
+    fn job_state(&self) -> crate::spec::JobState {
+        match self {
+            Self::Spawning { .. } => crate::spec::JobState::Pending,
+            Self::Running { .. } | Self::Cancelling => crate::spec::JobState::Running,
+            Self::Terminal(state) => state.clone(),
+        }
+    }
+}
+
 struct LocalJobEntry {
-    state: crate::spec::JobState,
+    lifecycle: LocalJobLifecycle,
     log_path: std::path::PathBuf,
     job_dir: std::path::PathBuf,
-    cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
     done_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+struct LocalJobStore {
+    entries: std::collections::HashMap<crate::spec::JobHandle, LocalJobEntry>,
+    terminal_order: std::collections::VecDeque<crate::spec::JobHandle>,
+}
+
+impl LocalJobStore {
+    fn new() -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            terminal_order: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn active_count(&self) -> u32 {
+        let count = self.entries.values().filter(|entry| !entry.lifecycle.is_terminal()).count();
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
+    fn record_terminal(
+        &mut self,
+        handle: &crate::spec::JobHandle,
+        final_state: crate::spec::JobState,
+    ) {
+        assert!(final_state.is_terminal());
+        if let Some(entry) = self.entries.get_mut(handle) {
+            assert!(!entry.lifecycle.is_terminal());
+            entry.lifecycle = LocalJobLifecycle::Terminal(final_state);
+            self.terminal_order.push_back(handle.clone());
+            while self.terminal_order.len() > RETAINED_TERMINAL_JOBS_MAX {
+                let Some(oldest) = self.terminal_order.pop_front() else {
+                    break;
+                };
+                if self.entries.get(&oldest).is_some_and(|item| item.lifecycle.is_terminal()) {
+                    let evicted = self.entries.remove(&oldest);
+                    assert!(evicted.is_some());
+                }
+            }
+            assert!(self.terminal_order.len() <= RETAINED_TERMINAL_JOBS_MAX);
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct LocalRunner {
     config: LocalRunnerConfig,
-    jobs: std::sync::Arc<
-        tokio::sync::Mutex<std::collections::HashMap<crate::spec::JobHandle, LocalJobEntry>>,
-    >,
+    jobs: std::sync::Arc<tokio::sync::Mutex<LocalJobStore>>,
 }
 
 impl std::fmt::Debug for LocalRunner {
@@ -59,7 +133,7 @@ impl LocalRunner {
         config.validate()?;
         Ok(Self {
             config,
-            jobs: std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            jobs: std::sync::Arc::new(tokio::sync::Mutex::new(LocalJobStore::new())),
         })
     }
 
@@ -67,8 +141,8 @@ impl LocalRunner {
         &self,
         handle: &crate::spec::JobHandle,
     ) -> Result<std::path::PathBuf, crate::error::RunnerError> {
-        let jobs = self.jobs.lock().await;
-        let Some(entry) = jobs.get(handle) else {
+        let store = self.jobs.lock().await;
+        let Some(entry) = store.entries.get(handle) else {
             return Err(crate::error::RunnerError::NotFound { handle: handle.as_str().to_owned() });
         };
         Ok(entry.job_dir.clone())
@@ -81,8 +155,10 @@ impl crate::spec::Runner for LocalRunner {
         &self,
         spec: &crate::spec::RunSpec,
     ) -> Result<crate::spec::JobHandle, crate::error::RunnerError> {
-        self.config.validate()?;
         spec.validate_for_local(&self.config.budget)?;
+        let Some((program, cmd_args)) = spec.command.split_first() else {
+            unreachable!();
+        };
 
         let handle = crate::spec::JobHandle::for_run(spec.run_id);
         let job_dir = self.config.base_dir.join(handle.as_str());
@@ -92,65 +168,94 @@ impl crate::spec::Runner for LocalRunner {
         let log_path = job_dir.join("run.log");
 
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        let max_jobs = self.config.budget.max_concurrent_jobs.get();
         {
-            let mut jobs = self.jobs.lock().await;
-            if jobs.contains_key(&handle) {
+            let mut store = self.jobs.lock().await;
+            if store.entries.contains_key(&handle) {
                 return Err(crate::error::RunnerError::AlreadyExists {
                     handle: handle.as_str().to_owned(),
                 });
             }
-            let active = jobs.values().filter(|entry| !entry.state.is_terminal()).count();
-            if active >= self.config.budget.max_concurrent_jobs {
-                return Err(crate::error::RunnerError::CapacityExceeded {
-                    active,
-                    max: self.config.budget.max_concurrent_jobs,
-                });
+            let active = store.active_count();
+            assert!(active <= max_jobs);
+            if active >= max_jobs {
+                return Err(crate::error::RunnerError::CapacityExceeded { active, max: max_jobs });
             }
-            jobs.insert(
+            let previous = store.entries.insert(
                 handle.clone(),
                 LocalJobEntry {
-                    state: crate::spec::JobState::Pending,
+                    lifecycle: LocalJobLifecycle::Spawning { cancel_requested: false },
                     log_path: log_path.clone(),
                     job_dir: job_dir.clone(),
-                    cancel_tx: None,
                     done_rx,
                 },
             );
+            assert!(previous.is_none());
+            assert!(store.active_count() <= max_jobs);
         }
 
-        let spawn_result =
-            spawn_local_child(&self.config, spec, &work_dir, &tmp_dir, &data_dir, &log_path).await;
-        let child = match spawn_result {
+        let spawn_result = spawn_local_child(
+            &self.config,
+            spec,
+            &handle,
+            program,
+            cmd_args,
+            &work_dir,
+            &tmp_dir,
+            &data_dir,
+            &log_path,
+        )
+        .await;
+        let mut child = match spawn_result {
             Ok(child) => child,
             Err(error) => {
-                let mut jobs = self.jobs.lock().await;
-                let removed = jobs.remove(&handle);
-                drop(removed);
+                let mut store = self.jobs.lock().await;
+                let removed = store.entries.remove(&handle);
+                assert!(removed.is_some());
                 drop(done_tx);
                 return Err(error);
             },
         };
 
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        {
-            let mut jobs = self.jobs.lock().await;
-            if let Some(entry) = jobs.get_mut(&handle) {
-                entry.state = crate::spec::JobState::Running;
-                entry.cancel_tx = Some(cancel_tx);
+        let cancelled_during_spawn = {
+            let mut store = self.jobs.lock().await;
+            let Some(entry) = store.entries.get_mut(&handle) else {
+                unreachable!();
+            };
+            match entry.lifecycle {
+                LocalJobLifecycle::Spawning { cancel_requested: true } => {
+                    entry.lifecycle = LocalJobLifecycle::Cancelling;
+                    true
+                },
+                LocalJobLifecycle::Spawning { cancel_requested: false } => {
+                    entry.lifecycle = LocalJobLifecycle::Running { cancel_tx };
+                    false
+                },
+                LocalJobLifecycle::Running { .. }
+                | LocalJobLifecycle::Cancelling
+                | LocalJobLifecycle::Terminal(_) => unreachable!(),
             }
+        };
+
+        if cancelled_during_spawn {
+            terminate_child(&mut child).await;
+            {
+                let mut store = self.jobs.lock().await;
+                store.record_terminal(&handle, crate::spec::JobState::Cancelled);
+            }
+            done_tx.send_modify(|done| *done = true);
+            return Ok(handle);
         }
 
-        let deadline = std::time::Duration::from_secs(u64::from(spec.deadline_seconds));
+        let deadline = std::time::Duration::from_secs(u64::from(spec.deadline_seconds.get()));
         let jobs = std::sync::Arc::clone(&self.jobs);
         let monitor_handle = handle.clone();
         let monitor = tokio::spawn(async move {
             let final_state = monitor_child(child, deadline, cancel_rx).await;
             {
-                let mut locked = jobs.lock().await;
-                if let Some(entry) = locked.get_mut(&monitor_handle) {
-                    entry.state = final_state;
-                    entry.cancel_tx = None;
-                }
+                let mut store = jobs.lock().await;
+                store.record_terminal(&monitor_handle, final_state);
             }
             done_tx.send_modify(|done| *done = true);
         });
@@ -163,11 +268,11 @@ impl crate::spec::Runner for LocalRunner {
         &self,
         handle: &crate::spec::JobHandle,
     ) -> Result<crate::spec::JobState, crate::error::RunnerError> {
-        let jobs = self.jobs.lock().await;
-        let Some(entry) = jobs.get(handle) else {
+        let store = self.jobs.lock().await;
+        let Some(entry) = store.entries.get(handle) else {
             return Err(crate::error::RunnerError::NotFound { handle: handle.as_str().to_owned() });
         };
-        Ok(entry.state.clone())
+        Ok(entry.lifecycle.job_state())
     }
 
     async fn cancel(
@@ -175,16 +280,28 @@ impl crate::spec::Runner for LocalRunner {
         handle: &crate::spec::JobHandle,
     ) -> Result<(), crate::error::RunnerError> {
         let (cancel_tx, mut done_rx) = {
-            let mut jobs = self.jobs.lock().await;
-            let Some(entry) = jobs.get_mut(handle) else {
+            let mut store = self.jobs.lock().await;
+            let Some(entry) = store.entries.get_mut(handle) else {
                 return Err(crate::error::RunnerError::NotFound {
                     handle: handle.as_str().to_owned(),
                 });
             };
-            if entry.state.is_terminal() {
-                return Ok(());
+            match &mut entry.lifecycle {
+                LocalJobLifecycle::Terminal(_) => return Ok(()),
+                LocalJobLifecycle::Spawning { cancel_requested } => {
+                    *cancel_requested = true;
+                    (None, entry.done_rx.clone())
+                },
+                LocalJobLifecycle::Cancelling => (None, entry.done_rx.clone()),
+                LocalJobLifecycle::Running { .. } => {
+                    let previous =
+                        std::mem::replace(&mut entry.lifecycle, LocalJobLifecycle::Cancelling);
+                    let LocalJobLifecycle::Running { cancel_tx } = previous else {
+                        unreachable!();
+                    };
+                    (Some(cancel_tx), entry.done_rx.clone())
+                },
             }
-            (entry.cancel_tx.take(), entry.done_rx.clone())
         };
 
         if let Some(tx) = cancel_tx
@@ -192,8 +309,9 @@ impl crate::spec::Runner for LocalRunner {
         {
             tracing::debug!(%handle, "local job finished before cancel signal arrived");
         }
-        let waited = done_rx.wait_for(|&done| done).await;
-        drop(waited);
+        if let Err(error) = done_rx.wait_for(|&done| done).await {
+            tracing::debug!(%handle, %error, "local job monitor closed before completion");
+        }
         Ok(())
     }
 
@@ -203,20 +321,33 @@ impl crate::spec::Runner for LocalRunner {
         offset: u64,
         max_bytes: usize,
     ) -> Result<crate::spec::LogChunk, crate::error::RunnerError> {
-        let (log_path, is_terminal) = {
-            let jobs = self.jobs.lock().await;
-            let Some(entry) = jobs.get(handle) else {
+        let (log_path, is_spawning, is_terminal) = {
+            let store = self.jobs.lock().await;
+            let Some(entry) = store.entries.get(handle) else {
                 return Err(crate::error::RunnerError::NotFound {
                     handle: handle.as_str().to_owned(),
                 });
             };
-            (entry.log_path.clone(), entry.state.is_terminal())
+            (entry.log_path.clone(), entry.lifecycle.is_spawning(), entry.lifecycle.is_terminal())
         };
 
         let capped = max_bytes.min(crate::spec::LOG_READ_MAX_BYTES);
-        let mut file = tokio::fs::File::open(&log_path).await.map_err(|source| {
-            crate::error::RunnerError::Io { context: "open local run log file", source }
-        })?;
+        let mut file = match tokio::fs::File::open(&log_path).await {
+            Ok(file) => file,
+            Err(source) if is_spawning && source.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(crate::spec::LogChunk {
+                    bytes: Vec::new(),
+                    next_offset: offset,
+                    complete: false,
+                });
+            },
+            Err(source) => {
+                return Err(crate::error::RunnerError::Io {
+                    context: "open local run log file",
+                    source,
+                });
+            },
+        };
         let total_len = file
             .metadata()
             .await
@@ -229,7 +360,7 @@ impl crate::spec::Runner for LocalRunner {
         if offset >= total_len || capped == 0 {
             return Ok(crate::spec::LogChunk {
                 bytes: Vec::new(),
-                next_offset: offset.min(total_len),
+                next_offset: offset,
                 complete: is_terminal && offset >= total_len,
             });
         }
@@ -237,10 +368,13 @@ impl crate::spec::Runner for LocalRunner {
         let sought = file.seek(std::io::SeekFrom::Start(offset)).await.map_err(|source| {
             crate::error::RunnerError::Io { context: "seek local run log file", source }
         })?;
-        debug_assert_eq!(sought, offset);
+        assert_eq!(sought, offset);
 
         let remaining = usize::try_from(total_len.saturating_sub(offset)).unwrap_or(capped);
         let to_read = remaining.min(capped);
+        assert!(to_read > 0);
+        assert!(to_read <= capped);
+
         let mut buffer = vec![0u8; to_read];
         let mut filled = 0usize;
         while filled < to_read {
@@ -250,12 +384,15 @@ impl crate::spec::Runner for LocalRunner {
             if read_now == 0 {
                 break;
             }
+            assert!(read_now <= to_read - filled);
             filled = filled.saturating_add(read_now);
         }
+        assert!(filled <= to_read);
         buffer.truncate(filled);
 
         let delta = u64::try_from(buffer.len()).unwrap_or(u64::MAX);
         let next_offset = offset.saturating_add(delta);
+        assert!(next_offset >= offset);
         let complete = is_terminal && next_offset >= total_len;
         Ok(crate::spec::LogChunk { bytes: buffer, next_offset, complete })
     }
@@ -264,6 +401,9 @@ impl crate::spec::Runner for LocalRunner {
 async fn spawn_local_child(
     config: &LocalRunnerConfig,
     spec: &crate::spec::RunSpec,
+    handle: &crate::spec::JobHandle,
+    program: &str,
+    cmd_args: &[String],
     work_dir: &std::path::Path,
     tmp_dir: &std::path::Path,
     data_dir: &std::path::Path,
@@ -282,26 +422,21 @@ async fn spawn_local_child(
         source,
     })?;
 
-    let stdout_file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(log_path)
-        .map_err(|source| crate::error::RunnerError::Io {
-            context: "create local run log file",
-            source,
-        })?;
+    let stdout_async =
+        tokio::fs::OpenOptions::new().create_new(true).write(true).open(log_path).await.map_err(
+            |source| {
+                if source.kind() == std::io::ErrorKind::AlreadyExists {
+                    crate::error::RunnerError::AlreadyExists { handle: handle.as_str().to_owned() }
+                } else {
+                    crate::error::RunnerError::Io { context: "create local run log file", source }
+                }
+            },
+        )?;
+    let stdout_file = stdout_async.into_std().await;
     let stderr_file = stdout_file.try_clone().map_err(|source| crate::error::RunnerError::Io {
         context: "clone local run log handle for stderr",
         source,
     })?;
-
-    let Some((program, cmd_args)) = spec.command.split_first() else {
-        return Err(crate::error::RunnerError::InvalidSpec {
-            field: "command",
-            reason: "local runner requires a non-empty command".to_owned(),
-        });
-    };
 
     let mut command = tokio::process::Command::new(program);
     command
@@ -309,14 +444,6 @@ async fn spawn_local_child(
         .args(&spec.args)
         .current_dir(work_dir)
         .env_clear()
-        .env("HOME", work_dir)
-        .env("TMPDIR", tmp_dir)
-        .env("GARIMPO_RUN_ID", spec.run_id.to_string())
-        .env("GARIMPO_PROJECT", &spec.project_slug)
-        .env("GARIMPO_TARGET", &spec.target_name)
-        .env("GARIMPO_KIND", spec.kind.as_str())
-        .env("GARIMPO_COMMIT_REF", &spec.commit_ref)
-        .env("GARIMPO_DATA_DIR", data_dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(stdout_file))
         .stderr(std::process::Stdio::from(stderr_file))
@@ -326,8 +453,18 @@ async fn spawn_local_child(
         command.env("PATH", path);
     }
     for (key, value) in &spec.env {
+        assert!(!crate::spec::is_reserved_env_key(key));
         command.env(key, value);
     }
+    command
+        .env("HOME", work_dir)
+        .env("TMPDIR", tmp_dir)
+        .env("GARIMPO_RUN_ID", spec.run_id.to_string())
+        .env("GARIMPO_PROJECT", &spec.project_slug)
+        .env("GARIMPO_TARGET", &spec.target_name)
+        .env("GARIMPO_KIND", spec.kind.as_str())
+        .env("GARIMPO_COMMIT_REF", &spec.commit_ref)
+        .env("GARIMPO_DATA_DIR", data_dir);
 
     command.spawn().map_err(|source| crate::error::RunnerError::Io {
         context: "spawn local runner subprocess",

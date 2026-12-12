@@ -22,6 +22,27 @@ impl Drop for TempDir {
     }
 }
 
+fn test_local_config(base_dir: std::path::PathBuf) -> runner::LocalRunnerConfig {
+    let mut config = runner::LocalRunnerConfig::new(base_dir);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Nix build sandbox provides coreutils such as sleep only on PATH"
+    )]
+    if let Ok(path) = std::env::var("PATH")
+        && !path.is_empty()
+    {
+        config.path = Some(path);
+    }
+    config
+}
+
+const fn nonzero(value: u32) -> std::num::NonZeroU32 {
+    match std::num::NonZeroU32::new(value) {
+        Some(non_zero) => non_zero,
+        None => unreachable!(),
+    }
+}
+
 fn sh_spec(script: &str, deadline_seconds: u32) -> runner::RunSpec {
     let mut env = std::collections::BTreeMap::new();
     env.insert("CUSTOM_VAR".to_owned(), "custom-value".to_owned());
@@ -35,9 +56,9 @@ fn sh_spec(script: &str, deadline_seconds: u32) -> runner::RunSpec {
         args: Vec::new(),
         env,
         commit_ref: "abc1234".to_owned(),
-        cpu_millicores: 1_000,
-        memory_mib: 512,
-        deadline_seconds,
+        cpu_millicores: nonzero(1_000),
+        memory_mib: nonzero(512),
+        deadline_seconds: nonzero(deadline_seconds),
         data_mount_path: "/data".to_owned(),
     }
 }
@@ -63,8 +84,7 @@ async fn wait_until_terminal(
 #[tokio::test]
 async fn local_runner_succeeds_captures_logs_and_isolates_directories_and_env() {
     let temp = TempDir::new("local-ok").unwrap();
-    let local = runner::LocalRunner::new(runner::LocalRunnerConfig::new(temp.path().to_path_buf()))
-        .unwrap();
+    let local = runner::LocalRunner::new(test_local_config(temp.path().to_path_buf())).unwrap();
 
     let script = concat!(
         "printf 'out:%s:%s:%s:%s\\n' ",
@@ -89,6 +109,11 @@ async fn local_runner_succeeds_captures_logs_and_isolates_directories_and_env() 
     let rest = local.read_logs(&handle, first.next_offset, 4_096).await.unwrap();
     assert!(rest.complete);
 
+    let past_end = local.read_logs(&handle, rest.next_offset + 50, 4_096).await.unwrap();
+    assert_eq!(past_end.bytes, Vec::<u8>::new());
+    assert_eq!(past_end.next_offset, rest.next_offset + 50);
+    assert!(past_end.complete);
+
     let mut combined = first.bytes;
     combined.extend_from_slice(&rest.bytes);
     let log_text = String::from_utf8(combined).unwrap();
@@ -106,8 +131,7 @@ async fn local_runner_succeeds_captures_logs_and_isolates_directories_and_env() 
 #[tokio::test]
 async fn local_runner_reports_nonzero_exit_code_and_stderr() {
     let temp = TempDir::new("local-fail").unwrap();
-    let local = runner::LocalRunner::new(runner::LocalRunnerConfig::new(temp.path().to_path_buf()))
-        .unwrap();
+    let local = runner::LocalRunner::new(test_local_config(temp.path().to_path_buf())).unwrap();
 
     let spec = sh_spec("printf 'boom\\n' >&2; exit 42", 10);
     let handle = local.submit(&spec).await.unwrap();
@@ -131,10 +155,9 @@ async fn local_runner_reports_nonzero_exit_code_and_stderr() {
 #[tokio::test]
 async fn local_runner_enforces_deadline_timeout() {
     let temp = TempDir::new("local-timeout").unwrap();
-    let local = runner::LocalRunner::new(runner::LocalRunnerConfig::new(temp.path().to_path_buf()))
-        .unwrap();
+    let local = runner::LocalRunner::new(test_local_config(temp.path().to_path_buf())).unwrap();
 
-    let spec = sh_spec("printf 'starting\\n'; sleep 30", 1);
+    let spec = sh_spec("printf 'starting\\n'; exec sleep 30", 1);
     let handle = local.submit(&spec).await.unwrap();
 
     let started = tokio::time::Instant::now();
@@ -152,10 +175,9 @@ async fn local_runner_enforces_deadline_timeout() {
 #[tokio::test]
 async fn local_runner_cancels_running_job_and_is_idempotent() {
     let temp = TempDir::new("local-cancel").unwrap();
-    let local = runner::LocalRunner::new(runner::LocalRunnerConfig::new(temp.path().to_path_buf()))
-        .unwrap();
+    let local = runner::LocalRunner::new(test_local_config(temp.path().to_path_buf())).unwrap();
 
-    let spec = sh_spec("printf 'running\\n'; sleep 30", 60);
+    let spec = sh_spec("printf 'running\\n'; exec sleep 30", 60);
     let handle = local.submit(&spec).await.unwrap();
     assert_eq!(local.poll(&handle).await.unwrap(), runner::JobState::Running);
 
@@ -169,11 +191,11 @@ async fn local_runner_cancels_running_job_and_is_idempotent() {
 #[tokio::test]
 async fn local_runner_enforces_concurrency_cap_and_releases_slots() {
     let temp = TempDir::new("local-cap").unwrap();
-    let mut config = runner::LocalRunnerConfig::new(temp.path().to_path_buf());
-    config.budget.max_concurrent_jobs = 1;
+    let mut config = test_local_config(temp.path().to_path_buf());
+    config.budget.max_concurrent_jobs = std::num::NonZeroU32::new(1).unwrap();
     let local = runner::LocalRunner::new(config).unwrap();
 
-    let first_spec = sh_spec("sleep 30", 60);
+    let first_spec = sh_spec("exec sleep 30", 60);
     let first_handle = local.submit(&first_spec).await.unwrap();
 
     let second_spec = sh_spec("printf 'ok\\n'", 10);
@@ -189,4 +211,15 @@ async fn local_runner_enforces_concurrency_cap_and_releases_slots() {
         .await
         .unwrap();
     assert_eq!(state, runner::JobState::Succeeded);
+}
+
+#[tokio::test]
+async fn local_runner_rejects_reserved_runner_environment_overrides() {
+    let temp = TempDir::new("local-env").unwrap();
+    let local = runner::LocalRunner::new(test_local_config(temp.path().to_path_buf())).unwrap();
+
+    let mut spec = sh_spec("printf 'should-not-run\\n'", 10);
+    spec.env.insert("GARIMPO_DATA_DIR".to_owned(), "/etc".to_owned());
+    let err = local.submit(&spec).await.unwrap_err();
+    assert!(matches!(err, runner::RunnerError::InvalidSpec { field: "env", .. }), "{err:?}");
 }

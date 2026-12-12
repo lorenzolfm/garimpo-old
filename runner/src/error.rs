@@ -3,7 +3,7 @@ pub enum RunnerError {
     InvalidSpec { field: &'static str, reason: String },
     InvalidConfig { field: &'static str, reason: String },
     InvalidHandle { raw: String, reason: &'static str },
-    CapacityExceeded { active: usize, max: usize },
+    CapacityExceeded { active: u32, max: u32 },
     AlreadyExists { handle: String },
     NotFound { handle: String },
     Io { context: &'static str, source: std::io::Error },

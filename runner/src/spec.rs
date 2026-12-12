@@ -1,11 +1,49 @@
 pub const DEFAULT_DATA_MOUNT_PATH: &str = "/data";
 pub const LOG_READ_MAX_BYTES: usize = 4 * 1024 * 1024;
-pub const DEFAULT_MAX_CONCURRENT_JOBS: usize = 2;
-pub const DEFAULT_MAX_CPU_MILLICORES: u32 = 6_000;
-pub const DEFAULT_MAX_MEMORY_MIB: u32 = 8_192;
-pub const DEFAULT_MAX_DEADLINE_SECONDS: u32 = 86_400;
+pub const DEFAULT_MAX_CONCURRENT_JOBS: std::num::NonZeroU32 = nonzero_u32(2);
+pub const DEFAULT_MAX_CPU_MILLICORES: std::num::NonZeroU32 = nonzero_u32(6_000);
+pub const DEFAULT_MAX_MEMORY_MIB: std::num::NonZeroU32 = nonzero_u32(8_192);
+pub const DEFAULT_MAX_DEADLINE_SECONDS: std::num::NonZeroU32 = nonzero_u32(86_400);
+
+pub const COMMAND_PARTS_MAX: usize = 256;
+pub const ARGS_MAX: usize = 1_024;
+pub const ENV_VARS_MAX: usize = 256;
+pub const METADATA_VALUE_BYTES_MAX: usize = 256;
+pub const IMAGE_BYTES_MAX: usize = 512;
+pub const DATA_MOUNT_PATH_BYTES_MAX: usize = 256;
+pub const ENV_KEY_BYTES_MAX: usize = 128;
+pub const ENV_VALUE_BYTES_MAX: usize = 16 * 1024;
 
 const DNS_LABEL_MAX_LEN: usize = 63;
+const DNS_SUBDOMAIN_MAX_LEN: usize = 253;
+const JOB_HANDLE_PREFIX: &str = "garimpo-";
+const UUID_SIMPLE_HEX_LEN: usize = 32;
+
+const RESERVED_ENV_KEYS: [&str; 8] = [
+    "GARIMPO_RUN_ID",
+    "GARIMPO_PROJECT",
+    "GARIMPO_TARGET",
+    "GARIMPO_KIND",
+    "GARIMPO_COMMIT_REF",
+    "GARIMPO_DATA_DIR",
+    "TMPDIR",
+    "HOME",
+];
+
+const _: () = assert!(LOG_READ_MAX_BYTES > 0);
+const _: () = assert!(DNS_LABEL_MAX_LEN == 63);
+const _: () = assert!(DNS_SUBDOMAIN_MAX_LEN == 253);
+const _: () = assert!(JOB_HANDLE_PREFIX.len() + UUID_SIMPLE_HEX_LEN <= DNS_LABEL_MAX_LEN);
+const _: () = assert!(COMMAND_PARTS_MAX > 0);
+const _: () = assert!(ARGS_MAX > 0);
+const _: () = assert!(ENV_VARS_MAX > 0);
+
+pub(crate) const fn nonzero_u32(value: u32) -> std::num::NonZeroU32 {
+    match std::num::NonZeroU32::new(value) {
+        Some(non_zero) => non_zero,
+        None => unreachable!(),
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,10 +70,10 @@ impl std::fmt::Display for RunKind {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct ResourceBudget {
-    pub max_concurrent_jobs: usize,
-    pub max_cpu_millicores: u32,
-    pub max_memory_mib: u32,
-    pub max_deadline_seconds: u32,
+    pub max_concurrent_jobs: std::num::NonZeroU32,
+    pub max_cpu_millicores: std::num::NonZeroU32,
+    pub max_memory_mib: std::num::NonZeroU32,
+    pub max_deadline_seconds: std::num::NonZeroU32,
 }
 
 impl Default for ResourceBudget {
@@ -46,36 +84,6 @@ impl Default for ResourceBudget {
             max_memory_mib: DEFAULT_MAX_MEMORY_MIB,
             max_deadline_seconds: DEFAULT_MAX_DEADLINE_SECONDS,
         }
-    }
-}
-
-impl ResourceBudget {
-    pub fn validate(&self) -> Result<(), crate::error::RunnerError> {
-        if self.max_concurrent_jobs == 0 {
-            return Err(crate::error::RunnerError::InvalidConfig {
-                field: "max_concurrent_jobs",
-                reason: "must be at least 1".to_owned(),
-            });
-        }
-        if self.max_cpu_millicores == 0 {
-            return Err(crate::error::RunnerError::InvalidConfig {
-                field: "max_cpu_millicores",
-                reason: "must be greater than 0".to_owned(),
-            });
-        }
-        if self.max_memory_mib == 0 {
-            return Err(crate::error::RunnerError::InvalidConfig {
-                field: "max_memory_mib",
-                reason: "must be greater than 0".to_owned(),
-            });
-        }
-        if self.max_deadline_seconds == 0 {
-            return Err(crate::error::RunnerError::InvalidConfig {
-                field: "max_deadline_seconds",
-                reason: "must be greater than 0".to_owned(),
-            });
-        }
-        Ok(())
     }
 }
 
@@ -90,9 +98,9 @@ pub struct RunSpec {
     pub args: Vec<String>,
     pub env: std::collections::BTreeMap<String, String>,
     pub commit_ref: String,
-    pub cpu_millicores: u32,
-    pub memory_mib: u32,
-    pub deadline_seconds: u32,
+    pub cpu_millicores: std::num::NonZeroU32,
+    pub memory_mib: std::num::NonZeroU32,
+    pub deadline_seconds: std::num::NonZeroU32,
     pub data_mount_path: String,
 }
 
@@ -101,84 +109,45 @@ impl RunSpec {
         &self,
         budget: &ResourceBudget,
     ) -> Result<(), crate::error::RunnerError> {
-        if self.project_slug.trim().is_empty() {
-            return Err(crate::error::RunnerError::InvalidSpec {
-                field: "project_slug",
-                reason: "must not be empty".to_owned(),
-            });
-        }
-        if self.target_name.trim().is_empty() {
-            return Err(crate::error::RunnerError::InvalidSpec {
-                field: "target_name",
-                reason: "must not be empty".to_owned(),
-            });
-        }
-        if self.cpu_millicores == 0 || self.cpu_millicores > budget.max_cpu_millicores {
+        validate_metadata_field("project_slug", &self.project_slug, false)?;
+        validate_metadata_field("target_name", &self.target_name, false)?;
+        validate_metadata_field("commit_ref", &self.commit_ref, true)?;
+
+        if self.cpu_millicores > budget.max_cpu_millicores {
             return Err(crate::error::RunnerError::InvalidSpec {
                 field: "cpu_millicores",
                 reason: format!(
-                    "must be between 1 and {} (got {})",
+                    "must be at most {} (got {})",
                     budget.max_cpu_millicores, self.cpu_millicores,
                 ),
             });
         }
-        if self.memory_mib == 0 || self.memory_mib > budget.max_memory_mib {
+        if self.memory_mib > budget.max_memory_mib {
             return Err(crate::error::RunnerError::InvalidSpec {
                 field: "memory_mib",
                 reason: format!(
-                    "must be between 1 and {} (got {})",
+                    "must be at most {} (got {})",
                     budget.max_memory_mib, self.memory_mib,
                 ),
             });
         }
-        if self.deadline_seconds == 0 || self.deadline_seconds > budget.max_deadline_seconds {
+        if self.deadline_seconds > budget.max_deadline_seconds {
             return Err(crate::error::RunnerError::InvalidSpec {
                 field: "deadline_seconds",
                 reason: format!(
-                    "must be between 1 and {} (got {})",
+                    "must be at most {} (got {})",
                     budget.max_deadline_seconds, self.deadline_seconds,
                 ),
             });
         }
-        if !self.data_mount_path.starts_with('/')
-            || self.data_mount_path.contains('\0')
-            || self.data_mount_path.split('/').any(|segment| segment == "..")
-        {
-            return Err(crate::error::RunnerError::InvalidSpec {
-                field: "data_mount_path",
-                reason: "must be a clean absolute path".to_owned(),
-            });
-        }
-        for part in &self.command {
-            if part.contains('\0') {
-                return Err(crate::error::RunnerError::InvalidSpec {
-                    field: "command",
-                    reason: "must not contain NUL bytes".to_owned(),
-                });
-            }
-        }
-        for arg in &self.args {
-            if arg.contains('\0') {
-                return Err(crate::error::RunnerError::InvalidSpec {
-                    field: "args",
-                    reason: "must not contain NUL bytes".to_owned(),
-                });
-            }
-        }
-        for (key, value) in &self.env {
-            if key.is_empty() || key.contains('=') || key.contains('\0') {
-                return Err(crate::error::RunnerError::InvalidSpec {
-                    field: "env",
-                    reason: format!("invalid environment key '{key}'"),
-                });
-            }
-            if value.contains('\0') {
-                return Err(crate::error::RunnerError::InvalidSpec {
-                    field: "env",
-                    reason: format!("environment value for '{key}' contains NUL byte"),
-                });
-            }
-        }
+
+        validate_data_mount_path(&self.data_mount_path)?;
+        validate_command_and_args(&self.command, &self.args)?;
+        validate_env_map(&self.env)?;
+
+        assert!(self.cpu_millicores <= budget.max_cpu_millicores);
+        assert!(self.memory_mib <= budget.max_memory_mib);
+        assert!(self.deadline_seconds <= budget.max_deadline_seconds);
         Ok(())
     }
 
@@ -187,10 +156,19 @@ impl RunSpec {
         budget: &ResourceBudget,
     ) -> Result<(), crate::error::RunnerError> {
         self.validate_common(budget)?;
-        if self.image.trim().is_empty() || self.image.chars().any(char::is_whitespace) {
+        if self.image.len() > IMAGE_BYTES_MAX {
             return Err(crate::error::RunnerError::InvalidSpec {
                 field: "image",
-                reason: "must be a non-empty container image reference without whitespace"
+                reason: format!("must be at most {IMAGE_BYTES_MAX} bytes"),
+            });
+        }
+        if self.image.trim().is_empty()
+            || self.image.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(crate::error::RunnerError::InvalidSpec {
+                field: "image",
+                reason: "must be a non-empty container image reference without whitespace or \
+                         control characters"
                     .to_owned(),
             });
         }
@@ -218,6 +196,164 @@ impl RunSpec {
     }
 }
 
+fn validate_metadata_field(
+    field: &'static str,
+    value: &str,
+    allow_empty: bool,
+) -> Result<(), crate::error::RunnerError> {
+    if !allow_empty && value.trim().is_empty() {
+        return Err(crate::error::RunnerError::InvalidSpec {
+            field,
+            reason: "must not be empty".to_owned(),
+        });
+    }
+    if value.len() > METADATA_VALUE_BYTES_MAX {
+        return Err(crate::error::RunnerError::InvalidSpec {
+            field,
+            reason: format!("must be at most {METADATA_VALUE_BYTES_MAX} bytes"),
+        });
+    }
+    if value.chars().any(char::is_control) {
+        return Err(crate::error::RunnerError::InvalidSpec {
+            field,
+            reason: "must not contain control characters".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_data_mount_path(path: &str) -> Result<(), crate::error::RunnerError> {
+    if !path.starts_with('/') {
+        return Err(crate::error::RunnerError::InvalidSpec {
+            field: "data_mount_path",
+            reason: "must be an absolute path starting with '/'".to_owned(),
+        });
+    }
+    if path.len() > DATA_MOUNT_PATH_BYTES_MAX {
+        return Err(crate::error::RunnerError::InvalidSpec {
+            field: "data_mount_path",
+            reason: format!("must be at most {DATA_MOUNT_PATH_BYTES_MAX} bytes"),
+        });
+    }
+    if path.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(crate::error::RunnerError::InvalidSpec {
+            field: "data_mount_path",
+            reason: "must not contain control characters or whitespace".to_owned(),
+        });
+    }
+    if path == "/" {
+        return Err(crate::error::RunnerError::InvalidSpec {
+            field: "data_mount_path",
+            reason: "must not mount over root '/'".to_owned(),
+        });
+    }
+    if path == "/tmp" || path.starts_with("/tmp/") {
+        return Err(crate::error::RunnerError::InvalidSpec {
+            field: "data_mount_path",
+            reason: "must not collide with '/tmp' emptyDir mount".to_owned(),
+        });
+    }
+    let remainder = path.strip_prefix('/').unwrap_or("");
+    for segment in remainder.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(crate::error::RunnerError::InvalidSpec {
+                field: "data_mount_path",
+                reason: "must be a normalized absolute path without '.', '..', or empty segments"
+                    .to_owned(),
+            });
+        }
+    }
+    assert!(path.starts_with('/'));
+    assert_ne!(path, "/");
+    assert_ne!(path, "/tmp");
+    assert!(!path.starts_with("/tmp/"));
+    Ok(())
+}
+
+fn validate_command_and_args(
+    command: &[String],
+    args: &[String],
+) -> Result<(), crate::error::RunnerError> {
+    if command.len() > COMMAND_PARTS_MAX {
+        return Err(crate::error::RunnerError::InvalidSpec {
+            field: "command",
+            reason: format!("must have at most {COMMAND_PARTS_MAX} elements"),
+        });
+    }
+    for part in command {
+        if part.contains('\0') {
+            return Err(crate::error::RunnerError::InvalidSpec {
+                field: "command",
+                reason: "must not contain NUL bytes".to_owned(),
+            });
+        }
+    }
+    if args.len() > ARGS_MAX {
+        return Err(crate::error::RunnerError::InvalidSpec {
+            field: "args",
+            reason: format!("must have at most {ARGS_MAX} elements"),
+        });
+    }
+    for arg in args {
+        if arg.contains('\0') {
+            return Err(crate::error::RunnerError::InvalidSpec {
+                field: "args",
+                reason: "must not contain NUL bytes".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_env_map(
+    env: &std::collections::BTreeMap<String, String>,
+) -> Result<(), crate::error::RunnerError> {
+    if env.len() > ENV_VARS_MAX {
+        return Err(crate::error::RunnerError::InvalidSpec {
+            field: "env",
+            reason: format!("must have at most {ENV_VARS_MAX} entries"),
+        });
+    }
+    for (key, value) in env {
+        if key.is_empty()
+            || key.len() > ENV_KEY_BYTES_MAX
+            || key.contains('=')
+            || key.chars().any(char::is_control)
+        {
+            return Err(crate::error::RunnerError::InvalidSpec {
+                field: "env",
+                reason: format!("invalid environment key '{key}'"),
+            });
+        }
+        if is_reserved_env_key(key) {
+            return Err(crate::error::RunnerError::InvalidSpec {
+                field: "env",
+                reason: format!("environment key '{key}' is reserved by the runner"),
+            });
+        }
+        if value.len() > ENV_VALUE_BYTES_MAX {
+            return Err(crate::error::RunnerError::InvalidSpec {
+                field: "env",
+                reason: format!(
+                    "environment value for '{key}' exceeds {ENV_VALUE_BYTES_MAX} bytes"
+                ),
+            });
+        }
+        if value.contains('\0') {
+            return Err(crate::error::RunnerError::InvalidSpec {
+                field: "env",
+                reason: format!("environment value for '{key}' contains NUL byte"),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[must_use]
+pub(crate) fn is_reserved_env_key(key: &str) -> bool {
+    RESERVED_ENV_KEYS.contains(&key)
+}
+
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize)]
 #[serde(transparent)]
 pub struct JobHandle(String);
@@ -225,7 +361,10 @@ pub struct JobHandle(String);
 impl JobHandle {
     #[must_use]
     pub fn for_run(run_id: uuid::Uuid) -> Self {
-        Self(format!("garimpo-{}", run_id.simple()))
+        let raw = format!("{JOB_HANDLE_PREFIX}{}", run_id.simple());
+        assert_eq!(raw.len(), JOB_HANDLE_PREFIX.len() + UUID_SIMPLE_HEX_LEN);
+        assert!(validate_dns_label(&raw).is_ok());
+        Self(raw)
     }
 
     pub fn parse(raw: &str) -> Result<Self, crate::error::RunnerError> {
@@ -259,12 +398,6 @@ impl<'de> serde::Deserialize<'de> for JobHandle {
 }
 
 pub(crate) fn validate_dns_label(raw: &str) -> Result<(), &'static str> {
-    if raw.is_empty() {
-        return Err("must not be empty");
-    }
-    if raw.len() > DNS_LABEL_MAX_LEN {
-        return Err("must be at most 63 characters");
-    }
     let bytes = raw.as_bytes();
     let Some(&first) = bytes.first() else {
         return Err("must not be empty");
@@ -272,11 +405,27 @@ pub(crate) fn validate_dns_label(raw: &str) -> Result<(), &'static str> {
     let Some(&last) = bytes.last() else {
         return Err("must not be empty");
     };
+    if bytes.len() > DNS_LABEL_MAX_LEN {
+        return Err("must be at most 63 characters");
+    }
     if !is_lower_alnum(first) || !is_lower_alnum(last) {
         return Err("must start and end with a lowercase ASCII letter or digit");
     }
     if !bytes.iter().all(|&byte| is_lower_alnum(byte) || byte == b'-') {
         return Err("must contain only lowercase ASCII letters, digits, or '-'");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_dns_subdomain(raw: &str) -> Result<(), &'static str> {
+    if raw.is_empty() {
+        return Err("must not be empty");
+    }
+    if raw.len() > DNS_SUBDOMAIN_MAX_LEN {
+        return Err("must be at most 253 characters");
+    }
+    for label in raw.split('.') {
+        validate_dns_label(label)?;
     }
     Ok(())
 }
@@ -353,6 +502,50 @@ mod tests {
         assert!(crate::spec::JobHandle::parse(&too_long).is_err());
         let max_len = "a".repeat(63);
         assert!(crate::spec::JobHandle::parse(&max_len).is_ok());
+    }
+
+    #[test]
+    fn dns_subdomain_validation_accepts_nodes_and_pods_and_rejects_traversal() {
+        for good in ["homelab-2", "garimpo-abc123-xyz99", "node.cluster.local"] {
+            assert!(crate::spec::validate_dns_subdomain(good).is_ok(), "{good}");
+        }
+        for bad in ["", "../secrets", "pod/log", "pod?x=1", "a..b", ".leading", "trailing.", "A.b"]
+        {
+            assert!(crate::spec::validate_dns_subdomain(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn data_mount_path_rejects_root_tmp_and_unnormalized_paths() {
+        for good in ["/data", "/var/lib/garimpo", "/mnt/corpus-1"] {
+            assert!(crate::spec::validate_data_mount_path(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "relative",
+            "/",
+            "/tmp",
+            "/tmp/sub",
+            "/data/",
+            "//data",
+            "/data/.",
+            "/data/../etc",
+            "/data\0evil",
+            "/data with space",
+        ] {
+            assert!(crate::spec::validate_data_mount_path(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn resource_budget_deserialization_rejects_zero_values() {
+        let json = r#"{
+            "max_concurrent_jobs": 0,
+            "max_cpu_millicores": 6000,
+            "max_memory_mib": 8192,
+            "max_deadline_seconds": 86400
+        }"#;
+        assert!(serde_json::from_str::<crate::spec::ResourceBudget>(json).is_err());
     }
 
     #[test]

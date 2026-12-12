@@ -2,10 +2,11 @@ pub const RUNNER_CONTAINER_NAME: &str = "runner";
 pub const DEFAULT_NODE_NAME: &str = "homelab-2";
 pub const DEFAULT_PVC_NAME: &str = "garimpo-data";
 pub const DEFAULT_NAMESPACE: &str = "default";
-pub const DEFAULT_RUN_AS_USER: u32 = 65_532;
-pub const DEFAULT_RUN_AS_GROUP: u32 = 65_532;
+pub const DEFAULT_RUN_AS_USER: std::num::NonZeroU32 = crate::spec::nonzero_u32(65_532);
+pub const DEFAULT_RUN_AS_GROUP: std::num::NonZeroU32 = crate::spec::nonzero_u32(65_532);
 pub const DEFAULT_TTL_SECONDS_AFTER_FINISHED: u32 = 3_600;
-pub const DEFAULT_TMP_SIZE_LIMIT_MIB: u32 = 256;
+pub const TTL_SECONDS_AFTER_FINISHED_MAX: u32 = 2_147_483_647;
+pub const DEFAULT_TMP_SIZE_LIMIT_MIB: std::num::NonZeroU32 = crate::spec::nonzero_u32(256);
 
 pub const APP_LABEL: &str = "app";
 pub const APP_JOB_VALUE: &str = "garimpo-job";
@@ -18,6 +19,10 @@ pub const KIND_LABEL: &str = "garimpo.io/kind";
 pub const COMMIT_REF_ANNOTATION: &str = "garimpo.io/commit-ref";
 
 const LABEL_VALUE_MAX_LEN: usize = 63;
+
+const _: () = assert!(DEFAULT_TTL_SECONDS_AFTER_FINISHED <= TTL_SECONDS_AFTER_FINISHED_MAX);
+const _: () = assert!(TTL_SECONDS_AFTER_FINISHED_MAX <= i32::MAX.cast_unsigned());
+const _: () = assert!(LABEL_VALUE_MAX_LEN == 63);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub enum ImagePullPolicy {
@@ -43,10 +48,10 @@ pub struct K8sRunnerConfig {
     pub namespace: String,
     pub node_name: String,
     pub pvc_name: String,
-    pub run_as_user: u32,
-    pub run_as_group: u32,
+    pub run_as_user: std::num::NonZeroU32,
+    pub run_as_group: std::num::NonZeroU32,
     pub ttl_seconds_after_finished: u32,
-    pub tmp_size_limit_mib: u32,
+    pub tmp_size_limit_mib: std::num::NonZeroU32,
     pub image_pull_policy: ImagePullPolicy,
     pub budget: crate::spec::ResourceBudget,
 }
@@ -69,17 +74,16 @@ impl Default for K8sRunnerConfig {
 
 impl K8sRunnerConfig {
     pub fn validate(&self) -> Result<(), crate::error::RunnerError> {
-        self.budget.validate()?;
         if let Err(reason) = crate::spec::validate_dns_label(&self.namespace) {
             return Err(crate::error::RunnerError::InvalidConfig {
                 field: "namespace",
                 reason: reason.to_owned(),
             });
         }
-        if self.node_name.trim().is_empty() || self.node_name.chars().any(char::is_whitespace) {
+        if let Err(reason) = crate::spec::validate_dns_subdomain(&self.node_name) {
             return Err(crate::error::RunnerError::InvalidConfig {
                 field: "node_name",
-                reason: "must be a non-empty hostname without whitespace".to_owned(),
+                reason: reason.to_owned(),
             });
         }
         if let Err(reason) = crate::spec::validate_dns_label(&self.pvc_name) {
@@ -88,22 +92,12 @@ impl K8sRunnerConfig {
                 reason: reason.to_owned(),
             });
         }
-        if self.run_as_user == 0 {
+        if self.ttl_seconds_after_finished > TTL_SECONDS_AFTER_FINISHED_MAX {
             return Err(crate::error::RunnerError::InvalidConfig {
-                field: "run_as_user",
-                reason: "root UID 0 is forbidden".to_owned(),
-            });
-        }
-        if self.run_as_group == 0 {
-            return Err(crate::error::RunnerError::InvalidConfig {
-                field: "run_as_group",
-                reason: "root GID 0 is forbidden".to_owned(),
-            });
-        }
-        if self.tmp_size_limit_mib == 0 {
-            return Err(crate::error::RunnerError::InvalidConfig {
-                field: "tmp_size_limit_mib",
-                reason: "must be greater than 0".to_owned(),
+                field: "ttl_seconds_after_finished",
+                reason: format!(
+                    "must be at most {TTL_SECONDS_AFTER_FINISHED_MAX} (Kubernetes int32 max)"
+                ),
             });
         }
         Ok(())
@@ -124,29 +118,35 @@ pub fn sanitize_label_value(raw: &str) -> String {
         }
     }
     let trimmed = cleaned.trim_matches(|ch: char| !ch.is_ascii_alphanumeric());
-    if trimmed.is_empty() { "unknown".to_owned() } else { trimmed.to_owned() }
+    let sanitized = if trimmed.is_empty() { "unknown".to_owned() } else { trimmed.to_owned() };
+    assert_ne!(sanitized, "");
+    assert!(sanitized.len() <= LABEL_VALUE_MAX_LEN);
+    assert!(sanitized.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric));
+    assert!(sanitized.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric));
+    sanitized
 }
 
-#[must_use]
 pub fn build_job_manifest(
     spec: &crate::spec::RunSpec,
     config: &K8sRunnerConfig,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, crate::error::RunnerError> {
+    config.validate()?;
+    spec.validate_for_k8s(&config.budget)?;
+
     let handle = crate::spec::JobHandle::for_run(spec.run_id);
-    let uid = if config.run_as_user == 0 { DEFAULT_RUN_AS_USER } else { config.run_as_user };
-    let gid = if config.run_as_group == 0 { DEFAULT_RUN_AS_GROUP } else { config.run_as_group };
-    let tmp_limit = if config.tmp_size_limit_mib == 0 {
-        DEFAULT_TMP_SIZE_LIMIT_MIB
-    } else {
-        config.tmp_size_limit_mib
-    };
-    let cpu = format!("{}m", spec.cpu_millicores);
-    let memory = format!("{}Mi", spec.memory_mib);
-    let data_mount = if spec.data_mount_path.is_empty() {
-        crate::spec::DEFAULT_DATA_MOUNT_PATH
-    } else {
-        spec.data_mount_path.as_str()
-    };
+    let uid = config.run_as_user.get();
+    let gid = config.run_as_group.get();
+    let tmp_limit = config.tmp_size_limit_mib.get();
+    let cpu = format!("{}m", spec.cpu_millicores.get());
+    let memory = format!("{}Mi", spec.memory_mib.get());
+    let data_mount = spec.data_mount_path.as_str();
+    let ttl_seconds = i32::try_from(config.ttl_seconds_after_finished).unwrap_or(i32::MAX);
+
+    assert!(uid > 0);
+    assert!(gid > 0);
+    assert!(tmp_limit > 0);
+    assert_ne!(data_mount, "/");
+    assert_ne!(data_mount, "/tmp");
 
     let labels = serde_json::json!({
         APP_LABEL: APP_JOB_VALUE,
@@ -158,15 +158,22 @@ pub fn build_job_manifest(
     });
 
     let mut env_map = std::collections::BTreeMap::new();
-    env_map.insert("GARIMPO_RUN_ID".to_owned(), spec.run_id.to_string());
-    env_map.insert("GARIMPO_PROJECT".to_owned(), spec.project_slug.clone());
-    env_map.insert("GARIMPO_TARGET".to_owned(), spec.target_name.clone());
-    env_map.insert("GARIMPO_KIND".to_owned(), spec.kind.as_str().to_owned());
-    env_map.insert("GARIMPO_COMMIT_REF".to_owned(), spec.commit_ref.clone());
-    env_map.insert("GARIMPO_DATA_DIR".to_owned(), data_mount.to_owned());
-    env_map.insert("TMPDIR".to_owned(), "/tmp".to_owned());
     for (key, value) in &spec.env {
-        env_map.insert(key.clone(), value.clone());
+        assert!(!crate::spec::is_reserved_env_key(key));
+        let previous = env_map.insert(key.clone(), value.clone());
+        assert!(previous.is_none());
+    }
+    for (key, value) in [
+        ("GARIMPO_RUN_ID", spec.run_id.to_string()),
+        ("GARIMPO_PROJECT", spec.project_slug.clone()),
+        ("GARIMPO_TARGET", spec.target_name.clone()),
+        ("GARIMPO_KIND", spec.kind.as_str().to_owned()),
+        ("GARIMPO_COMMIT_REF", spec.commit_ref.clone()),
+        ("GARIMPO_DATA_DIR", data_mount.to_owned()),
+        ("TMPDIR", "/tmp".to_owned()),
+    ] {
+        let previous = env_map.insert(key.to_owned(), value);
+        assert!(previous.is_none());
     }
     let env_entries: Vec<serde_json::Value> = env_map
         .into_iter()
@@ -228,7 +235,7 @@ pub fn build_job_manifest(
         ]),
     );
 
-    serde_json::json!({
+    Ok(serde_json::json!({
         "apiVersion": "batch/v1",
         "kind": "Job",
         "metadata": {
@@ -245,8 +252,8 @@ pub fn build_job_manifest(
         },
         "spec": {
             "backoffLimit": 0,
-            "activeDeadlineSeconds": i64::from(spec.deadline_seconds),
-            "ttlSecondsAfterFinished": i64::from(config.ttl_seconds_after_finished),
+            "activeDeadlineSeconds": i64::from(spec.deadline_seconds.get()),
+            "ttlSecondsAfterFinished": ttl_seconds,
             "template": {
                 "metadata": {
                     "labels": labels,
@@ -254,6 +261,7 @@ pub fn build_job_manifest(
                 "spec": {
                     "restartPolicy": "Never",
                     "automountServiceAccountToken": false,
+                    "enableServiceLinks": false,
                     "nodeSelector": {
                         "kubernetes.io/hostname": config.node_name,
                     },
@@ -284,7 +292,7 @@ pub fn build_job_manifest(
                 },
             },
         },
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -302,9 +310,9 @@ mod tests {
             args: vec!["--max-total-time=3600".to_owned()],
             env,
             commit_ref: "deadbeef".to_owned(),
-            cpu_millicores: 2_000,
-            memory_mib: 3_072,
-            deadline_seconds: 14_400,
+            cpu_millicores: std::num::NonZeroU32::new(2_000).unwrap(),
+            memory_mib: std::num::NonZeroU32::new(3_072).unwrap(),
+            deadline_seconds: std::num::NonZeroU32::new(14_400).unwrap(),
             data_mount_path: "/data".to_owned(),
         }
     }
@@ -313,10 +321,8 @@ mod tests {
     fn manifest_enforces_every_hardened_security_and_schema_invariant() {
         let spec = sample_spec();
         let config = crate::k8s_manifest::K8sRunnerConfig::default();
-        config.validate().unwrap();
-        spec.validate_for_k8s(&config.budget).unwrap();
 
-        let manifest = crate::k8s_manifest::build_job_manifest(&spec, &config);
+        let manifest = crate::k8s_manifest::build_job_manifest(&spec, &config).unwrap();
 
         assert_eq!(manifest["apiVersion"], "batch/v1");
         assert_eq!(manifest["kind"], "Job");
@@ -341,6 +347,7 @@ mod tests {
         let pod_spec = &job_spec["template"]["spec"];
         assert_eq!(pod_spec["restartPolicy"], "Never");
         assert_eq!(pod_spec["automountServiceAccountToken"], false);
+        assert_eq!(pod_spec["enableServiceLinks"], false);
         assert_eq!(pod_spec["nodeSelector"]["kubernetes.io/hostname"], "homelab-2");
 
         let pod_security = &pod_spec["securityContext"];
@@ -391,21 +398,16 @@ mod tests {
     }
 
     #[test]
-    fn manifest_never_emits_root_uid_even_if_config_has_zero() {
-        let spec = sample_spec();
-        let config = crate::k8s_manifest::K8sRunnerConfig {
-            run_as_user: 0,
-            run_as_group: 0,
-            ..crate::k8s_manifest::K8sRunnerConfig::default()
-        };
-        assert!(config.validate().is_err());
-
-        let manifest = crate::k8s_manifest::build_job_manifest(&spec, &config);
-        let pod_spec = &manifest["spec"]["template"]["spec"];
-        assert_eq!(pod_spec["securityContext"]["runAsUser"], 65_532);
-        assert_eq!(pod_spec["securityContext"]["runAsGroup"], 65_532);
-        assert_eq!(pod_spec["containers"][0]["securityContext"]["runAsUser"], 65_532);
-        assert_eq!(pod_spec["containers"][0]["securityContext"]["runAsGroup"], 65_532);
+    fn config_deserialization_rejects_root_uid_gid_and_zero_tmp_limit() {
+        let base = serde_json::to_value(crate::k8s_manifest::K8sRunnerConfig::default()).unwrap();
+        for field in ["run_as_user", "run_as_group", "tmp_size_limit_mib"] {
+            let mut value = base.clone();
+            value[field] = serde_json::json!(0);
+            assert!(
+                serde_json::from_value::<crate::k8s_manifest::K8sRunnerConfig>(value).is_err(),
+                "expected zero {field} to fail deserialization",
+            );
+        }
     }
 
     #[test]
@@ -414,7 +416,7 @@ mod tests {
         spec.command.clear();
         spec.args.clear();
         let config = crate::k8s_manifest::K8sRunnerConfig::default();
-        let manifest = crate::k8s_manifest::build_job_manifest(&spec, &config);
+        let manifest = crate::k8s_manifest::build_job_manifest(&spec, &config).unwrap();
         let container = manifest["spec"]["template"]["spec"]["containers"][0].as_object().unwrap();
         assert!(!container.contains_key("command"));
         assert!(!container.contains_key("args"));
@@ -434,23 +436,45 @@ mod tests {
 
     #[test]
     fn config_and_spec_validation_reject_unsafe_inputs() {
-        let budget = crate::spec::ResourceBudget::default();
+        let config = crate::k8s_manifest::K8sRunnerConfig::default();
+        let budget = config.budget;
+
         let mut bad_image = sample_spec();
         bad_image.image = "ghcr.io/bad image".to_owned();
-        assert!(bad_image.validate_for_k8s(&budget).is_err());
+        assert!(crate::k8s_manifest::build_job_manifest(&bad_image, &config).is_err());
 
         let mut over_mem = sample_spec();
-        over_mem.memory_mib = budget.max_memory_mib + 1;
-        assert!(over_mem.validate_for_k8s(&budget).is_err());
+        over_mem.memory_mib = std::num::NonZeroU32::new(budget.max_memory_mib.get() + 1).unwrap();
+        assert!(crate::k8s_manifest::build_job_manifest(&over_mem, &config).is_err());
 
-        let mut bad_mount = sample_spec();
-        bad_mount.data_mount_path = "/data/../etc".to_owned();
-        assert!(bad_mount.validate_for_k8s(&budget).is_err());
+        for bad_path in ["/", "/tmp", "/tmp/nested", "/data/../etc"] {
+            let mut bad_mount = sample_spec();
+            bad_mount.data_mount_path = bad_path.to_owned();
+            assert!(
+                crate::k8s_manifest::build_job_manifest(&bad_mount, &config).is_err(),
+                "{bad_path}",
+            );
+        }
+
+        for reserved in ["GARIMPO_RUN_ID", "GARIMPO_DATA_DIR", "TMPDIR", "HOME"] {
+            let mut bad_env = sample_spec();
+            bad_env.env.insert(reserved.to_owned(), "override".to_owned());
+            assert!(
+                crate::k8s_manifest::build_job_manifest(&bad_env, &config).is_err(),
+                "{reserved}",
+            );
+        }
 
         let bad_ns = crate::k8s_manifest::K8sRunnerConfig {
             namespace: "Bad_Namespace".to_owned(),
             ..crate::k8s_manifest::K8sRunnerConfig::default()
         };
         assert!(bad_ns.validate().is_err());
+
+        let bad_ttl = crate::k8s_manifest::K8sRunnerConfig {
+            ttl_seconds_after_finished: crate::k8s_manifest::TTL_SECONDS_AFTER_FINISHED_MAX + 1,
+            ..crate::k8s_manifest::K8sRunnerConfig::default()
+        };
+        assert!(bad_ttl.validate().is_err());
     }
 }

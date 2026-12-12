@@ -1,19 +1,57 @@
 use http_body_util::BodyExt as _;
 use rustls_pki_types::pem::PemObject as _;
+use std::io::Read as _;
 
 pub const DEFAULT_SERVICE_ACCOUNT_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 pub const DEFAULT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const RESPONSE_BODY_MAX_BYTES: usize = 8 * 1024 * 1024;
+const CA_CERT_PEM_BYTES_MAX: usize = 1024 * 1024;
+const CA_CERTS_MAX: usize = 128;
+const TOKEN_BYTES_MAX: usize = 64 * 1024;
+const NAMESPACE_BYTES_MAX: usize = 256;
+
+const _: () = assert!(crate::spec::LOG_READ_MAX_BYTES <= RESPONSE_BODY_MAX_BYTES);
+const _: () = assert!(CA_CERTS_MAX > 0);
+const _: () = assert!(TOKEN_BYTES_MAX > 0);
+const _: () = assert!(NAMESPACE_BYTES_MAX > 63);
+const _: () = assert!(!DEFAULT_REQUEST_TIMEOUT.is_zero());
 
 #[derive(Clone)]
 struct BearerToken(zeroize::Zeroizing<String>);
 
 impl BearerToken {
-    fn new(raw: String) -> Self {
-        Self(zeroize::Zeroizing::new(raw))
+    fn parse(raw: String) -> Result<Self, crate::error::RunnerError> {
+        let wrapped = zeroize::Zeroizing::new(raw);
+        if wrapped.is_empty() {
+            return Err(crate::error::RunnerError::InvalidConfig {
+                field: "bearer_token",
+                reason: "must not be empty".to_owned(),
+            });
+        }
+        if wrapped.len() > TOKEN_BYTES_MAX {
+            return Err(crate::error::RunnerError::InvalidConfig {
+                field: "bearer_token",
+                reason: format!("must be at most {TOKEN_BYTES_MAX} bytes"),
+            });
+        }
+        if wrapped.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+            return Err(crate::error::RunnerError::InvalidConfig {
+                field: "bearer_token",
+                reason: "must not contain whitespace or control characters".to_owned(),
+            });
+        }
+        let header = zeroize::Zeroizing::new(format!("Bearer {}", wrapped.as_str()));
+        if let Err(error) = http::header::HeaderValue::from_str(header.as_str()) {
+            return Err(crate::error::RunnerError::InvalidConfig {
+                field: "bearer_token",
+                reason: format!("invalid HTTP authorization header value: {error}"),
+            });
+        }
+        assert!(header.starts_with("Bearer "));
+        Ok(Self(header))
     }
 
-    fn as_str(&self) -> &str {
+    fn as_header_value(&self) -> &str {
         self.0.as_str()
     }
 }
@@ -25,30 +63,75 @@ impl std::fmt::Debug for BearerToken {
 }
 
 #[derive(Clone)]
+enum K8sTransport {
+    Http,
+    Https {
+        server_name: rustls_pki_types::ServerName<'static>,
+        tls: std::sync::Arc<rustls::ClientConfig>,
+    },
+}
+
+#[derive(Clone)]
 struct K8sEndpoint {
-    host: String,
-    port: u16,
-    tls: Option<std::sync::Arc<rustls::ClientConfig>>,
+    authority: String,
+    transport: K8sTransport,
 }
 
 impl std::fmt::Debug for K8sEndpoint {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("K8sEndpoint")
-            .field("host", &self.host)
-            .field("port", &self.port)
-            .field("tls", &self.tls.is_some())
+            .field("authority", &self.authority)
+            .field("tls", &matches!(self.transport, K8sTransport::Https { .. }))
             .finish()
     }
 }
 
 impl K8sEndpoint {
-    fn authority(&self) -> String {
-        if self.host.contains(':') {
-            format!("[{}]:{}", self.host, self.port)
-        } else {
-            format!("{}:{}", self.host, self.port)
+    fn build(
+        host: &str,
+        port: u16,
+        tls: Option<std::sync::Arc<rustls::ClientConfig>>,
+    ) -> Result<Self, crate::error::RunnerError> {
+        let Some(port) = std::num::NonZeroU16::new(port) else {
+            return Err(crate::error::RunnerError::InvalidConfig {
+                field: "port",
+                reason: "must be non-zero".to_owned(),
+            });
+        };
+        validate_host(host)?;
+        let authority = format_authority(host, port);
+        if let Err(error) = http::header::HeaderValue::from_str(&authority) {
+            return Err(crate::error::RunnerError::InvalidConfig {
+                field: "host",
+                reason: format!("invalid HTTP Host header '{authority}': {error}"),
+            });
         }
+        let transport =
+            match tls {
+                Some(tls_config) => {
+                    let server_name = rustls_pki_types::ServerName::try_from(host.to_owned())
+                        .map_err(|error| crate::error::RunnerError::Tls {
+                            message: format!("invalid server name '{host}': {error}"),
+                        })?;
+                    K8sTransport::Https { server_name, tls: tls_config }
+                },
+                None => K8sTransport::Http,
+            };
+        assert_ne!(authority, "");
+        Ok(Self { authority, transport })
+    }
+
+    fn authority(&self) -> &str {
+        self.authority.as_str()
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -72,7 +155,7 @@ impl K8sClient {
                 reason: format!("invalid port '{port_raw}': {error}"),
             })?;
         Self::from_service_account_dir(
-            host,
+            &host,
             port,
             std::path::Path::new(DEFAULT_SERVICE_ACCOUNT_DIR),
             config,
@@ -80,19 +163,24 @@ impl K8sClient {
     }
 
     pub fn from_service_account_dir(
-        host: String,
+        host: &str,
         port: u16,
         service_account_dir: &std::path::Path,
         mut config: crate::k8s_manifest::K8sRunnerConfig,
     ) -> Result<Self, crate::error::RunnerError> {
         let token_path = service_account_dir.join("token");
-        let token = std::fs::read_to_string(&token_path)
-            .map_err(|source| crate::error::RunnerError::Io {
-                context: "read service account token",
-                source,
-            })?
-            .trim()
-            .to_owned();
+        let token_bytes = zeroize::Zeroizing::new(read_bounded_file(
+            &token_path,
+            TOKEN_BYTES_MAX,
+            "read service account token",
+        )?);
+        let token_text = std::str::from_utf8(token_bytes.as_slice()).map_err(|error| {
+            crate::error::RunnerError::InvalidConfig {
+                field: "token",
+                reason: format!("service account token is not valid UTF-8: {error}"),
+            }
+        })?;
+        let token = token_text.trim().to_owned();
         if token.is_empty() {
             return Err(crate::error::RunnerError::InvalidConfig {
                 field: "token",
@@ -101,66 +189,77 @@ impl K8sClient {
         }
 
         let ca_path = service_account_dir.join("ca.crt");
-        let ca_pem = std::fs::read(&ca_path).map_err(|source| crate::error::RunnerError::Io {
-            context: "read service account ca.crt",
-            source,
-        })?;
+        let ca_pem =
+            read_bounded_file(&ca_path, CA_CERT_PEM_BYTES_MAX, "read service account ca.crt")?;
 
         let namespace_path = service_account_dir.join("namespace");
-        if namespace_path.exists() {
-            let namespace = std::fs::read_to_string(&namespace_path)
-                .map_err(|source| crate::error::RunnerError::Io {
-                    context: "read service account namespace",
-                    source,
-                })?
-                .trim()
-                .to_owned();
-            if !namespace.is_empty() {
+        match read_bounded_file(
+            &namespace_path,
+            NAMESPACE_BYTES_MAX,
+            "read service account namespace",
+        ) {
+            Ok(bytes) => {
+                let raw = String::from_utf8(bytes).map_err(|error| {
+                    crate::error::RunnerError::InvalidConfig {
+                        field: "namespace",
+                        reason: format!("service account namespace is not valid UTF-8: {error}"),
+                    }
+                })?;
+                let namespace = raw.trim().to_owned();
+                if namespace.is_empty() {
+                    return Err(crate::error::RunnerError::InvalidConfig {
+                        field: "namespace",
+                        reason: "service account namespace file is empty".to_owned(),
+                    });
+                }
                 config.namespace = namespace;
-            }
+            },
+            Err(crate::error::RunnerError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error),
         }
 
         Self::new_https(host, port, token, &ca_pem, config)
     }
 
     pub fn new_https(
-        host: String,
+        host: &str,
         port: u16,
         bearer_token: String,
         ca_cert_pem: &[u8],
         config: crate::k8s_manifest::K8sRunnerConfig,
     ) -> Result<Self, crate::error::RunnerError> {
-        validate_endpoint(&host, port)?;
         config.validate()?;
+        let token = BearerToken::parse(bearer_token)?;
         let tls_config = build_tls_config(ca_cert_pem)?;
-        Ok(Self {
-            endpoint: K8sEndpoint { host, port, tls: Some(std::sync::Arc::new(tls_config)) },
-            token: BearerToken::new(bearer_token),
-            config,
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-        })
+        let endpoint = K8sEndpoint::build(host, port, Some(std::sync::Arc::new(tls_config)))?;
+        Ok(Self { endpoint, token, config, request_timeout: DEFAULT_REQUEST_TIMEOUT })
     }
 
     pub fn new_http(
-        host: String,
+        host: &str,
         port: u16,
         bearer_token: String,
         config: crate::k8s_manifest::K8sRunnerConfig,
     ) -> Result<Self, crate::error::RunnerError> {
-        validate_endpoint(&host, port)?;
         config.validate()?;
-        Ok(Self {
-            endpoint: K8sEndpoint { host, port, tls: None },
-            token: BearerToken::new(bearer_token),
-            config,
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-        })
+        let token = BearerToken::parse(bearer_token)?;
+        let endpoint = K8sEndpoint::build(host, port, None)?;
+        Ok(Self { endpoint, token, config, request_timeout: DEFAULT_REQUEST_TIMEOUT })
     }
 
-    #[must_use]
-    pub fn with_request_timeout(mut self, timeout: std::time::Duration) -> Self {
+    pub fn with_request_timeout(
+        mut self,
+        timeout: std::time::Duration,
+    ) -> Result<Self, crate::error::RunnerError> {
+        if timeout.is_zero() {
+            return Err(crate::error::RunnerError::InvalidConfig {
+                field: "request_timeout",
+                reason: "must be greater than zero".to_owned(),
+            });
+        }
         self.request_timeout = timeout;
-        self
+        Ok(self)
     }
 
     #[must_use]
@@ -175,16 +274,17 @@ impl K8sClient {
         accept: &str,
         body: Option<Vec<u8>>,
     ) -> Result<(http::StatusCode, bytes::Bytes), crate::error::RunnerError> {
+        assert!(path_and_query.starts_with('/'));
+        assert!(!self.request_timeout.is_zero());
+
         let authority = self.endpoint.authority();
         let mut builder = http::Request::builder()
             .method(method)
             .uri(path_and_query)
-            .header(http::header::HOST, &authority)
-            .header(http::header::ACCEPT, accept);
-        if !self.token.as_str().is_empty() {
-            builder = builder
-                .header(http::header::AUTHORIZATION, format!("Bearer {}", self.token.as_str()));
-        }
+            .header(http::header::HOST, authority)
+            .header(http::header::ACCEPT, accept)
+            .header(http::header::CONNECTION, "close")
+            .header(http::header::AUTHORIZATION, self.token.as_header_value());
         let body_bytes = match body {
             Some(raw) => {
                 builder = builder.header(http::header::CONTENT_TYPE, "application/json");
@@ -199,7 +299,7 @@ impl K8sClient {
             }
         })?;
 
-        tokio::time::timeout(self.request_timeout, self.execute_http1(&authority, request))
+        tokio::time::timeout(self.request_timeout, self.execute_http1(authority, request))
             .await
             .map_err(|_elapsed| crate::error::RunnerError::Http {
                 context: "kubernetes api request",
@@ -216,21 +316,19 @@ impl K8sClient {
             crate::error::RunnerError::Io { context: "connect to kubernetes api server", source }
         })?;
 
-        if let Some(tls_config) = &self.endpoint.tls {
-            let server_name = rustls_pki_types::ServerName::try_from(self.endpoint.host.clone())
-                .map_err(|error| crate::error::RunnerError::Tls {
-                    message: format!("invalid server name '{}': {error}", self.endpoint.host),
-                })?;
-            let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::clone(tls_config));
-            let tls_stream = connector.connect(server_name, tcp).await.map_err(|source| {
-                crate::error::RunnerError::Io {
-                    context: "tls handshake with kubernetes api server",
-                    source,
-                }
-            })?;
-            send_on_stream(tls_stream, request).await
-        } else {
-            send_on_stream(tcp, request).await
+        match &self.endpoint.transport {
+            K8sTransport::Https { server_name, tls } => {
+                let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::clone(tls));
+                let tls_stream =
+                    connector.connect(server_name.clone(), tcp).await.map_err(|source| {
+                        crate::error::RunnerError::Io {
+                            context: "tls handshake with kubernetes api server",
+                            source,
+                        }
+                    })?;
+                send_on_stream(tls_stream, request).await
+            },
+            K8sTransport::Http => send_on_stream(tcp, request).await,
         }
     }
 
@@ -263,11 +361,8 @@ impl crate::spec::Runner for K8sClient {
         &self,
         spec: &crate::spec::RunSpec,
     ) -> Result<crate::spec::JobHandle, crate::error::RunnerError> {
-        self.config.validate()?;
-        spec.validate_for_k8s(&self.config.budget)?;
-
         let expected_handle = crate::spec::JobHandle::for_run(spec.run_id);
-        let manifest = crate::k8s_manifest::build_job_manifest(spec, &self.config);
+        let manifest = crate::k8s_manifest::build_job_manifest(spec, &self.config)?;
         let payload =
             serde_json::to_vec(&manifest).map_err(|error| crate::error::RunnerError::Parse {
                 context: "serialize kubernetes job manifest",
@@ -285,13 +380,34 @@ impl crate::spec::Runner for K8sClient {
         if !status.is_success() {
             return Err(parse_api_error(status, &body));
         }
-        if let Ok(created) = serde_json::from_slice::<K8sJob>(&body)
-            && let Some(name) = created.metadata.and_then(|meta| meta.name)
-            && let Ok(handle) = crate::spec::JobHandle::parse(&name)
-        {
-            return Ok(handle);
+        let created: K8sJob =
+            serde_json::from_slice(&body).map_err(|error| crate::error::RunnerError::Parse {
+                context: "kubernetes created job response",
+                message: error.to_string(),
+            })?;
+        let Some(name) = created.metadata.and_then(|meta| meta.name) else {
+            return Err(crate::error::RunnerError::Parse {
+                context: "kubernetes created job response",
+                message: "created job is missing metadata.name".to_owned(),
+            });
+        };
+        let handle = crate::spec::JobHandle::parse(&name).map_err(|error| {
+            crate::error::RunnerError::Parse {
+                context: "kubernetes created job response",
+                message: error.to_string(),
+            }
+        })?;
+        if handle != expected_handle {
+            return Err(crate::error::RunnerError::Parse {
+                context: "kubernetes created job response",
+                message: format!(
+                    "expected created job name '{}', got '{}'",
+                    expected_handle.as_str(),
+                    handle.as_str(),
+                ),
+            });
         }
-        Ok(expected_handle)
+        Ok(handle)
     }
 
     async fn poll(
@@ -320,20 +436,24 @@ impl crate::spec::Runner for K8sClient {
 
         let job_status = job.status.unwrap_or_default();
         for condition in &job_status.conditions {
-            if condition.status == "True" && condition.condition_type == "Complete" {
-                return Ok(crate::spec::JobState::Succeeded);
+            if condition.status != "True" {
+                continue;
             }
-            if condition.status == "True" && condition.condition_type == "Failed" {
-                if condition.reason.as_deref() == Some("DeadlineExceeded") {
-                    return Ok(crate::spec::JobState::TimedOut);
-                }
-                let pods = self.list_job_pods(handle).await.unwrap_or_default();
-                let (exit_code, pod_reason) = extract_pod_failure(&pods);
-                let reason = pod_reason
-                    .or_else(|| condition.reason.clone())
-                    .or_else(|| condition.message.clone())
-                    .unwrap_or_else(|| "JobFailed".to_owned());
-                return Ok(crate::spec::JobState::Failed { exit_code, reason });
+            match condition.condition_type.as_str() {
+                "Complete" => return Ok(crate::spec::JobState::Succeeded),
+                "Failed" => {
+                    if condition.reason.as_deref() == Some("DeadlineExceeded") {
+                        return Ok(crate::spec::JobState::TimedOut);
+                    }
+                    let pods = self.list_job_pods(handle).await?;
+                    let (exit_code, pod_reason) = extract_pod_failure(&pods);
+                    let reason = pod_reason
+                        .or_else(|| condition.reason.clone())
+                        .or_else(|| condition.message.clone())
+                        .unwrap_or_else(|| "JobFailed".to_owned());
+                    return Ok(crate::spec::JobState::Failed { exit_code, reason });
+                },
+                _ => {},
             }
         }
 
@@ -341,7 +461,7 @@ impl crate::spec::Runner for K8sClient {
             return Ok(crate::spec::JobState::Succeeded);
         }
         if job_status.failed.unwrap_or(0) > 0 {
-            let pods = self.list_job_pods(handle).await.unwrap_or_default();
+            let pods = self.list_job_pods(handle).await?;
             let (exit_code, pod_reason) = extract_pod_failure(&pods);
             return Ok(crate::spec::JobState::Failed {
                 exit_code,
@@ -349,7 +469,7 @@ impl crate::spec::Runner for K8sClient {
             });
         }
         if job_status.active.unwrap_or(0) > 0 {
-            let pods = self.list_job_pods(handle).await.unwrap_or_default();
+            let pods = self.list_job_pods(handle).await?;
             let running = pods.iter().any(|pod| {
                 pod.status.as_ref().and_then(|pod_status| pod_status.phase.as_deref())
                     == Some("Running")
@@ -402,6 +522,12 @@ impl crate::spec::Runner for K8sClient {
                 message: "pod entry is missing metadata.name".to_owned(),
             });
         };
+        if let Err(reason) = crate::spec::validate_dns_subdomain(pod_name) {
+            return Err(crate::error::RunnerError::Parse {
+                context: "kubernetes pod metadata",
+                message: format!("invalid pod name '{pod_name}': {reason}"),
+            });
+        }
         let phase = pod.status.as_ref().and_then(|pod_status| pod_status.phase.as_deref());
         let pod_terminal = matches!(phase, Some("Succeeded" | "Failed"));
 
@@ -429,9 +555,13 @@ impl crate::spec::Runner for K8sClient {
         let total_len = body.len();
         let start = usize::try_from(offset).unwrap_or(total_len).min(total_len);
         let end = start.saturating_add(capped).min(total_len);
+        assert!(start <= end);
+        assert!(end <= total_len);
         let chunk = body.slice(start..end).to_vec();
+        assert!(chunk.len() <= capped);
         let delta = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
         let next_offset = offset.saturating_add(delta);
+        assert!(next_offset >= offset);
         let complete = pod_terminal && end >= total_len;
         Ok(crate::spec::LogChunk { bytes: chunk, next_offset, complete })
     }
@@ -453,11 +583,11 @@ where
             }
         })?;
 
-    let driver = tokio::spawn(async move {
+    let driver = AbortOnDrop(tokio::spawn(async move {
         if let Err(error) = connection.await {
             tracing::debug!(%error, "kubernetes http connection ended");
         }
-    });
+    }));
 
     let response =
         sender.send_request(request).await.map_err(|error| crate::error::RunnerError::Http {
@@ -470,14 +600,50 @@ where
         context: "read kubernetes api response body",
         message: error.to_string(),
     })?;
+    let body = collected.to_bytes();
+    assert!(body.len() <= RESPONSE_BODY_MAX_BYTES);
     drop(driver);
-    Ok((status, collected.to_bytes()))
+    Ok((status, body))
+}
+
+fn read_bounded_file(
+    path: &std::path::Path,
+    max_bytes: usize,
+    context: &'static str,
+) -> Result<Vec<u8>, crate::error::RunnerError> {
+    assert!(max_bytes > 0);
+    let file = std::fs::File::open(path)
+        .map_err(|source| crate::error::RunnerError::Io { context, source })?;
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
+    let mut bytes = Vec::new();
+    let read_bytes = file
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|source| crate::error::RunnerError::Io { context, source })?;
+    assert_eq!(read_bytes, bytes.len());
+    if bytes.len() > max_bytes {
+        return Err(crate::error::RunnerError::InvalidConfig {
+            field: context,
+            reason: format!("file exceeds maximum size of {max_bytes} bytes"),
+        });
+    }
+    Ok(bytes)
 }
 
 fn build_tls_config(ca_cert_pem: &[u8]) -> Result<rustls::ClientConfig, crate::error::RunnerError> {
+    if ca_cert_pem.len() > CA_CERT_PEM_BYTES_MAX {
+        return Err(crate::error::RunnerError::Tls {
+            message: format!("ca.crt exceeds maximum size of {CA_CERT_PEM_BYTES_MAX} bytes"),
+        });
+    }
     let mut root_store = rustls::RootCertStore::empty();
     let mut added = 0usize;
     for parsed in rustls_pki_types::CertificateDer::pem_slice_iter(ca_cert_pem) {
+        if added >= CA_CERTS_MAX {
+            return Err(crate::error::RunnerError::Tls {
+                message: format!("ca.crt exceeds maximum of {CA_CERTS_MAX} certificates"),
+            });
+        }
         let cert = parsed.map_err(|error| crate::error::RunnerError::Tls {
             message: format!("invalid PEM certificate in ca.crt: {error}"),
         })?;
@@ -491,6 +657,7 @@ fn build_tls_config(ca_cert_pem: &[u8]) -> Result<rustls::ClientConfig, crate::e
             message: "ca.crt contained no PEM certificates".to_owned(),
         });
     }
+    assert!(added <= CA_CERTS_MAX);
     #[expect(deprecated, reason = "ring builds with stdenv.cc in Nix without cmake")]
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let tls_config = rustls::ClientConfig::builder_with_provider(provider)
@@ -501,20 +668,29 @@ fn build_tls_config(ca_cert_pem: &[u8]) -> Result<rustls::ClientConfig, crate::e
     Ok(tls_config)
 }
 
-fn validate_endpoint(host: &str, port: u16) -> Result<(), crate::error::RunnerError> {
-    if host.trim().is_empty() || host.chars().any(char::is_whitespace) {
+fn validate_host(host: &str) -> Result<(), crate::error::RunnerError> {
+    if host.is_empty() || host.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
         return Err(crate::error::RunnerError::InvalidConfig {
             field: "host",
-            reason: "must be a non-empty host or IP without whitespace".to_owned(),
+            reason: "must be a non-empty host or IP without whitespace or control characters"
+                .to_owned(),
         });
     }
-    if port == 0 {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let lowered = host.to_ascii_lowercase();
+    if let Err(reason) = crate::spec::validate_dns_subdomain(&lowered) {
         return Err(crate::error::RunnerError::InvalidConfig {
-            field: "port",
-            reason: "must be non-zero".to_owned(),
+            field: "host",
+            reason: format!("invalid hostname or IP address '{host}': {reason}"),
         });
     }
     Ok(())
+}
+
+fn format_authority(host: &str, port: std::num::NonZeroU16) -> String {
+    if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
 }
 
 fn read_k8s_env(name: &'static str) -> Result<String, crate::error::RunnerError> {
@@ -552,6 +728,9 @@ fn parse_api_error(status: http::StatusCode, body: &[u8]) -> crate::error::Runne
 }
 
 fn extract_pod_failure(pods: &[K8sPod]) -> (Option<i32>, Option<String>) {
+    let mut fallback_terminated: Option<(Option<i32>, Option<String>)> = None;
+    let mut fallback_pod_reason: Option<String> = None;
+
     for pod in pods {
         let Some(status) = &pod.status else {
             continue;
@@ -561,14 +740,25 @@ fn extract_pod_failure(pods: &[K8sPod]) -> (Option<i32>, Option<String>) {
                 container.state.as_ref().and_then(|state| state.terminated.as_ref())
             {
                 let reason = terminated.reason.clone().or_else(|| terminated.message.clone());
-                return (terminated.exit_code, reason);
+                if container.name.as_deref() == Some(crate::k8s_manifest::RUNNER_CONTAINER_NAME) {
+                    return (terminated.exit_code, reason);
+                }
+                if fallback_terminated.is_none() {
+                    fallback_terminated = Some((terminated.exit_code, reason));
+                }
             }
         }
-        if let Some(reason) = &status.reason {
-            return (None, Some(reason.clone()));
+        if fallback_pod_reason.is_none()
+            && let Some(reason) = &status.reason
+        {
+            fallback_pod_reason = Some(reason.clone());
         }
     }
-    (None, None)
+
+    if let Some(found) = fallback_terminated {
+        return found;
+    }
+    (None, fallback_pod_reason)
 }
 
 #[derive(serde::Deserialize)]
@@ -628,6 +818,7 @@ struct K8sPodStatus {
 
 #[derive(serde::Deserialize)]
 struct K8sContainerStatus {
+    name: Option<String>,
     state: Option<K8sContainerState>,
 }
 
@@ -647,27 +838,76 @@ struct K8sContainerTerminated {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn bearer_token_debug_is_redacted() {
-        let token = crate::k8s_client::BearerToken::new("super-secret-sa-jwt".to_owned());
+    fn bearer_token_debug_is_redacted_and_rejects_invalid_values() {
+        let token =
+            crate::k8s_client::BearerToken::parse("super-secret-sa-jwt".to_owned()).unwrap();
         let formatted = format!("{token:?}");
         assert!(!formatted.contains("super-secret-sa-jwt"));
         assert!(formatted.contains("REDACTED"));
+
+        for bad in ["", "bad token", "line1\r\nX-Evil: 1", "has\0nul"] {
+            assert!(crate::k8s_client::BearerToken::parse(bad.to_owned()).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
-    fn endpoint_formats_ipv6_and_ipv4_authorities() {
-        let ipv4 =
-            crate::k8s_client::K8sEndpoint { host: "10.96.0.1".to_owned(), port: 443, tls: None };
+    fn endpoint_formats_ipv6_and_ipv4_authorities_and_rejects_bad_hosts() {
+        let ipv4 = crate::k8s_client::K8sEndpoint::build("10.96.0.1", 443, None).unwrap();
         assert_eq!(ipv4.authority(), "10.96.0.1:443");
 
-        let ipv6 =
-            crate::k8s_client::K8sEndpoint { host: "fd00::1".to_owned(), port: 6443, tls: None };
+        let ipv6 = crate::k8s_client::K8sEndpoint::build("fd00::1", 6443, None).unwrap();
         assert_eq!(ipv6.authority(), "[fd00::1]:6443");
+
+        let dns =
+            crate::k8s_client::K8sEndpoint::build("kubernetes.default.svc", 443, None).unwrap();
+        assert_eq!(dns.authority(), "kubernetes.default.svc:443");
+
+        for bad in ["", "[::1]", "bad/host", "evil@host", "host:443", "host\r\n"] {
+            assert!(crate::k8s_client::K8sEndpoint::build(bad, 443, None).is_err(), "{bad:?}");
+        }
+        assert!(crate::k8s_client::K8sEndpoint::build("127.0.0.1", 0, None).is_err());
     }
 
     #[test]
     fn build_tls_config_rejects_empty_pem() {
         let err = crate::k8s_client::build_tls_config(b"").unwrap_err();
         assert!(matches!(err, crate::error::RunnerError::Tls { .. }));
+    }
+
+    #[test]
+    fn extract_pod_failure_prefers_runner_container_over_sidecars() {
+        let pods = vec![crate::k8s_client::K8sPod {
+            metadata: None,
+            status: Some(crate::k8s_client::K8sPodStatus {
+                phase: Some("Failed".to_owned()),
+                reason: None,
+                container_statuses: vec![
+                    crate::k8s_client::K8sContainerStatus {
+                        name: Some("sidecar".to_owned()),
+                        state: Some(crate::k8s_client::K8sContainerState {
+                            terminated: Some(crate::k8s_client::K8sContainerTerminated {
+                                exit_code: Some(0),
+                                reason: Some("Completed".to_owned()),
+                                message: None,
+                            }),
+                        }),
+                    },
+                    crate::k8s_client::K8sContainerStatus {
+                        name: Some("runner".to_owned()),
+                        state: Some(crate::k8s_client::K8sContainerState {
+                            terminated: Some(crate::k8s_client::K8sContainerTerminated {
+                                exit_code: Some(137),
+                                reason: Some("OOMKilled".to_owned()),
+                                message: None,
+                            }),
+                        }),
+                    },
+                ],
+            }),
+        }];
+        assert_eq!(
+            crate::k8s_client::extract_pod_failure(&pods),
+            (Some(137), Some("OOMKilled".to_owned())),
+        );
     }
 }
