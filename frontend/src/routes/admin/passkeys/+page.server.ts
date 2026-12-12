@@ -1,77 +1,82 @@
 import {
-  base64UrlToBytes,
+  CREDENTIAL_ID_BYTES_MAX,
   buildPasswordStepUpProof,
   listPasskeys,
+  parseBase64UrlField,
   parseSecondFactor,
+  readFormString,
   removePasskey,
-  type PasskeySummary,
+  requireAuthenticatedSession,
 } from "$lib/server/auth";
 import { describeGrpcError, grpcStatusToHttp } from "$lib/server/grpc";
-import { fail, redirect } from "@sveltejs/kit";
+import { fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
 export const load: PageServerLoad = async ({ locals }) => {
-  if (!locals.admin || !locals.sessionToken) {
-    redirect(303, "/login");
-  }
-  if (locals.admin.mustChangePassword) {
-    redirect(303, "/admin/password");
-  }
+  const { token } = requireAuthenticatedSession(locals);
 
   try {
-    const passkeys = await listPasskeys(locals.sessionToken);
+    const passkeys = await listPasskeys(token);
     return {
       passkeys: { ok: true as const, items: passkeys },
     };
   } catch (caught) {
     const info = describeGrpcError(caught);
     return {
-      passkeys: { ok: false as const, message: info.message, items: [] as PasskeySummary[] },
+      passkeys: { ok: false as const, message: info.message },
     };
   }
 };
 
 export const actions: Actions = {
   remove: async ({ request, locals }) => {
-    if (!locals.admin || !locals.sessionToken) {
-      redirect(303, "/login");
-    }
-    if (locals.admin.mustChangePassword) {
-      redirect(303, "/admin/password");
-    }
+    const { token } = requireAuthenticatedSession(locals);
 
     const formData = await request.formData();
-    const credentialId = String(formData.get("credentialId") ?? "").trim();
-    const password = String(formData.get("password") ?? "");
-    const secondFactor = parseSecondFactor(formData);
+    const credentialId = readFormString(formData, "credentialId").trim();
+    const password = readFormString(formData, "password");
+    const secondFactor = parseSecondFactor(formData, { allowNone: true });
+    const kind = secondFactor.ok ? secondFactor.value.kind : secondFactor.kind;
 
-    if (!credentialId || !password) {
+    const parsedCredentialId = parseBase64UrlField(
+      credentialId,
+      "credentialId",
+      CREDENTIAL_ID_BYTES_MAX,
+    );
+    if (!parsedCredentialId.ok) {
       return fail(400, {
-        removeError: "Password is required to remove a passkey.",
+        removeError: parsedCredentialId.error,
         removeCredentialId: credentialId,
-        removeSecondFactorKind: secondFactor.kind,
+        removeSecondFactorKind: kind,
       });
     }
 
-    if (secondFactor.kind !== "none" && !secondFactor.code) {
-      const label = secondFactor.kind === "totp" ? "TOTP code" : "recovery code";
+    if (!password) {
       return fail(400, {
-        removeError: `Enter a ${label}, or select None.`,
+        removeError: "Password is required to remove a passkey.",
+        removeCredentialId: credentialId,
+        removeSecondFactorKind: kind,
+      });
+    }
+
+    if (!secondFactor.ok) {
+      return fail(400, {
+        removeError: secondFactor.error,
         removeCredentialId: credentialId,
         removeSecondFactorKind: secondFactor.kind,
       });
     }
 
     try {
-      const proof = buildPasswordStepUpProof(password, secondFactor);
-      await removePasskey(locals.sessionToken, base64UrlToBytes(credentialId), proof);
+      const proof = buildPasswordStepUpProof(password, secondFactor.value);
+      await removePasskey(token, parsedCredentialId.bytes, proof);
       return { removed: true };
     } catch (caught) {
       const info = describeGrpcError(caught);
       return fail(grpcStatusToHttp(info.code), {
         removeError: info.message,
         removeCredentialId: credentialId,
-        removeSecondFactorKind: secondFactor.kind,
+        removeSecondFactorKind: secondFactor.value.kind,
       });
     }
   },

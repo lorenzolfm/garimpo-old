@@ -4,12 +4,12 @@ import { json } from "@sveltejs/kit";
 import type { RequestHandler } from "./$types";
 
 export const POST: RequestHandler = async ({ locals }) => {
-  if (!locals.admin || !locals.sessionToken || locals.admin.mustChangePassword) {
+  if (locals.session?.status !== "authenticated") {
     return json({ error: "Authentication required." }, { status: 401 });
   }
 
   try {
-    const response = await beginPasskeyStepUp(locals.sessionToken);
+    const response = await beginPasskeyStepUp(locals.session.token);
     return json({
       challenge: bytesToBase64Url(response.challenge),
       relyingPartyId: response.relyingPartyId,

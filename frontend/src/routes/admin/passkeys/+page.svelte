@@ -6,6 +6,7 @@
     createPasskeyCredential,
     getPasskeyAssertion,
     isWebAuthnSupported,
+    readJsonResponse,
     type PasskeyAssertOptions,
     type PasskeyCreateOptions,
   } from "$lib/webauthn";
@@ -29,6 +30,9 @@
   let removing = $state(false);
 
   $effect(() => {
+    if (!data.passkeys.ok || data.passkeys.items.length === 0) {
+      stepUpKind = "password";
+    }
     if (form?.removeCredentialId) {
       openRemoveId = form.removeCredentialId;
     }
@@ -58,28 +62,38 @@
       addError = "Enter your current password to confirm adding a passkey.";
       return;
     }
-    if (stepUpKind === "password" && addSecondFactorKind !== "none" && !addSecondFactorCode) {
+    if (
+      stepUpKind === "password" &&
+      addSecondFactorKind !== "none" &&
+      !addSecondFactorCode.trim()
+    ) {
       addError = "Enter your second factor code, or select None.";
       return;
     }
 
     adding = true;
     try {
-      const beginRes = await fetch("/admin/passkeys/begin", { method: "POST" });
-      const beginData = (await beginRes.json()) as PasskeyCreateOptions & { error?: string };
-      if (!beginRes.ok) {
-        throw new Error(beginData.error || "Could not start passkey registration.");
-      }
+      const beginRes = await fetch("/admin/passkeys/begin", {
+        method: "POST",
+        headers: { accept: "application/json" },
+      });
+      const beginData = await readJsonResponse<PasskeyCreateOptions>(
+        beginRes,
+        "Could not start passkey registration.",
+      );
 
       const registration = await createPasskeyCredential(beginData);
 
       let stepUp: Record<string, unknown>;
       if (stepUpKind === "passkey") {
-        const stepRes = await fetch("/admin/passkeys/step-up", { method: "POST" });
-        const stepData = (await stepRes.json()) as PasskeyAssertOptions & { error?: string };
-        if (!stepRes.ok) {
-          throw new Error(stepData.error || "Could not start passkey verification.");
-        }
+        const stepRes = await fetch("/admin/passkeys/step-up", {
+          method: "POST",
+          headers: { accept: "application/json" },
+        });
+        const stepData = await readJsonResponse<PasskeyAssertOptions>(
+          stepRes,
+          "Could not start passkey verification.",
+        );
         const assertion = await getPasskeyAssertion(stepData);
         stepUp = { kind: "passkey", assertion };
       } else {
@@ -93,13 +107,13 @@
 
       const finishRes = await fetch("/admin/passkeys/finish", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json",
+        },
         body: JSON.stringify({ name: trimmedName, registration, stepUp }),
       });
-      const finishData = (await finishRes.json()) as { ok?: boolean; error?: string };
-      if (!finishRes.ok) {
-        throw new Error(finishData.error || "Failed to register passkey.");
-      }
+      await readJsonResponse<{ ok?: boolean }>(finishRes, "Failed to register passkey.");
 
       passkeyName = "";
       addPassword = "";
@@ -347,6 +361,7 @@
             id="passkeyName"
             type="text"
             required
+            maxlength="64"
             bind:value={passkeyName}
             placeholder="YubiKey 5C / Laptop"
             class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm

@@ -1,18 +1,27 @@
 declare global {
   namespace App {
-    type AdminIdentity =
+    type AdminSession =
       | {
-          mustChangePassword: false;
+          status: "authenticated";
+          publicId: string;
+          token: string;
+        }
+      | {
+          status: "must_change_password";
+          token: string;
+        };
+
+    type AdminView =
+      | {
+          status: "authenticated";
           publicId: string;
         }
       | {
-          mustChangePassword: true;
-          publicId: null;
+          status: "must_change_password";
         };
 
     interface Locals {
-      admin: AdminIdentity | null;
-      sessionToken: string | null;
+      session: AdminSession | null;
     }
   }
 }

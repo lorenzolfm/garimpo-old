@@ -4,6 +4,7 @@
   import {
     getPasskeyAssertion,
     isWebAuthnSupported,
+    readJsonResponse,
     type PasskeyAssertOptions,
   } from "$lib/webauthn";
   import { onMount } from "svelte";
@@ -31,22 +32,28 @@
     passkeyError = null;
     passkeyBusy = true;
     try {
-      const beginRes = await fetch("/login/passkey/begin", { method: "POST" });
-      const beginData = (await beginRes.json()) as PasskeyAssertOptions & { error?: string };
-      if (!beginRes.ok) {
-        throw new Error(beginData.error || "Could not start passkey sign-in.");
-      }
+      const beginRes = await fetch("/login/passkey/begin", {
+        method: "POST",
+        headers: { accept: "application/json" },
+      });
+      const beginData = await readJsonResponse<PasskeyAssertOptions>(
+        beginRes,
+        "Could not start passkey sign-in.",
+      );
 
       const assertion = await getPasskeyAssertion(beginData);
       const finishRes = await fetch("/login/passkey/finish", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json",
+        },
         body: JSON.stringify({ assertion, next: data.next }),
       });
-      const finishData = (await finishRes.json()) as { redirectTo?: string; error?: string };
-      if (!finishRes.ok) {
-        throw new Error(finishData.error || "Passkey sign-in failed.");
-      }
+      const finishData = await readJsonResponse<{ redirectTo?: string }>(
+        finishRes,
+        "Passkey sign-in failed.",
+      );
       await goto(finishData.redirectTo || "/admin", { invalidateAll: true });
     } catch (caught) {
       passkeyError = caught instanceof Error ? caught.message : String(caught);

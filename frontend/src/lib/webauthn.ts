@@ -31,6 +31,42 @@ export interface PasskeyAssertionPayload {
   userHandle?: string;
 }
 
+export async function readJsonResponse<T>(response: Response, fallbackError: string): Promise<T> {
+  const contentType = response.headers.get("content-type") ?? "";
+  let parsed: unknown = null;
+  if (contentType.includes("application/json")) {
+    try {
+      parsed = await response.json();
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!response.ok) {
+    const serverError =
+      parsed &&
+      typeof parsed === "object" &&
+      "error" in parsed &&
+      typeof (parsed as { error?: unknown }).error === "string"
+        ? (parsed as { error: string }).error
+        : null;
+    const serverMessage =
+      parsed &&
+      typeof parsed === "object" &&
+      "message" in parsed &&
+      typeof (parsed as { message?: unknown }).message === "string"
+        ? (parsed as { message: string }).message
+        : null;
+    if (response.status === 401) {
+      throw new Error(serverError || "Your session has expired. Please sign in again.");
+    }
+    throw new Error(serverError || serverMessage || fallbackError);
+  }
+  if (parsed === null || typeof parsed !== "object") {
+    throw new Error(fallbackError);
+  }
+  return parsed as T;
+}
+
 export function isWebAuthnSupported(): boolean {
   return (
     typeof window !== "undefined" &&
@@ -91,7 +127,10 @@ export async function createPasskeyCredential(
   if (!(credential instanceof PublicKeyCredential)) {
     throw new Error("Passkey registration was cancelled.");
   }
-  const response = credential.response as AuthenticatorAttestationResponse;
+  if (!(credential.response instanceof AuthenticatorAttestationResponse)) {
+    throw new Error("Unexpected authenticator registration response.");
+  }
+  const response = credential.response;
   return {
     challenge: options.challenge,
     clientDataJson: arrayBufferToBase64Url(response.clientDataJSON),
@@ -117,13 +156,19 @@ export async function getPasskeyAssertion(
   if (!(credential instanceof PublicKeyCredential)) {
     throw new Error("Passkey verification was cancelled.");
   }
-  const response = credential.response as AuthenticatorAssertionResponse;
+  if (!(credential.response instanceof AuthenticatorAssertionResponse)) {
+    throw new Error("Unexpected authenticator assertion response.");
+  }
+  const response = credential.response;
   return {
     challenge: options.challenge,
     credentialId: arrayBufferToBase64Url(credential.rawId),
     clientDataJson: arrayBufferToBase64Url(response.clientDataJSON),
     authenticatorData: arrayBufferToBase64Url(response.authenticatorData),
     signature: arrayBufferToBase64Url(response.signature),
-    userHandle: response.userHandle ? arrayBufferToBase64Url(response.userHandle) : undefined,
+    userHandle:
+      response.userHandle && response.userHandle.byteLength > 0
+        ? arrayBufferToBase64Url(response.userHandle)
+        : undefined,
   };
 }

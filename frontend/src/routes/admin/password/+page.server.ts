@@ -1,75 +1,81 @@
-import { changePassword, parseSecondFactor } from "$lib/server/auth";
+import {
+  MAX_PASSWORD_BYTES,
+  MIN_PASSWORD_LENGTH,
+  changePassword,
+  parseSecondFactor,
+  readFormString,
+  requireAnySession,
+} from "$lib/server/auth";
 import { describeGrpcError, grpcStatusToHttp } from "$lib/server/grpc";
 import { fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
-const MIN_PASSWORD_LENGTH = 15;
-
 export const load: PageServerLoad = async ({ locals }) => {
-  if (!locals.admin) {
-    redirect(303, "/login");
-  }
+  const session = requireAnySession(locals);
   return {
-    mustChangePassword: locals.admin.mustChangePassword,
+    mustChangePassword: session.status === "must_change_password",
   };
 };
 
 export const actions: Actions = {
   default: async ({ request, locals }) => {
-    if (!locals.admin || !locals.sessionToken) {
-      redirect(303, "/login");
-    }
+    const session = requireAnySession(locals);
 
     const formData = await request.formData();
-    const currentPassword = String(formData.get("currentPassword") ?? "");
-    const newPassword = String(formData.get("newPassword") ?? "");
-    const confirmPassword = String(formData.get("confirmPassword") ?? "");
-    const secondFactor = parseSecondFactor(formData);
+    const currentPassword = readFormString(formData, "currentPassword");
+    const newPassword = readFormString(formData, "newPassword");
+    const confirmPassword = readFormString(formData, "confirmPassword");
+    const secondFactor = parseSecondFactor(formData, { allowNone: true });
+    const kind = secondFactor.ok ? secondFactor.value.kind : secondFactor.kind;
 
     if (!currentPassword || !newPassword || !confirmPassword) {
       return fail(400, {
         error: "All password fields are required.",
-        secondFactorKind: secondFactor.kind,
+        secondFactorKind: kind,
       });
     }
 
     if (newPassword !== confirmPassword) {
       return fail(400, {
         error: "New password and confirmation do not match.",
-        secondFactorKind: secondFactor.kind,
+        secondFactorKind: kind,
       });
     }
 
-    if (newPassword.length < MIN_PASSWORD_LENGTH) {
+    if ([...newPassword].length < MIN_PASSWORD_LENGTH) {
       return fail(400, {
         error: `New password must be at least ${MIN_PASSWORD_LENGTH} characters long.`,
-        secondFactorKind: secondFactor.kind,
+        secondFactorKind: kind,
       });
     }
 
-    if (secondFactor.kind !== "none" && !secondFactor.code) {
-      const label = secondFactor.kind === "totp" ? "TOTP code" : "recovery code";
+    if (Buffer.byteLength(newPassword, "utf8") > MAX_PASSWORD_BYTES) {
       return fail(400, {
-        error: `Enter a ${label}, or select None.`,
+        error: `New password must be at most ${MAX_PASSWORD_BYTES} bytes.`,
+        secondFactorKind: kind,
+      });
+    }
+
+    if (!secondFactor.ok) {
+      return fail(400, {
+        error: secondFactor.error,
         secondFactorKind: secondFactor.kind,
       });
     }
 
     try {
-      await changePassword(locals.sessionToken, currentPassword, newPassword, secondFactor);
-      if (locals.admin.mustChangePassword) {
-        redirect(303, "/admin");
-      }
-      return { success: true };
+      await changePassword(session.token, currentPassword, newPassword, secondFactor.value);
     } catch (caught) {
-      if (caught && typeof caught === "object" && "status" in caught && "location" in caught) {
-        throw caught;
-      }
       const info = describeGrpcError(caught);
       return fail(grpcStatusToHttp(info.code), {
         error: info.message,
-        secondFactorKind: secondFactor.kind,
+        secondFactorKind: secondFactor.value.kind,
       });
     }
+
+    if (session.status === "must_change_password") {
+      redirect(303, "/admin");
+    }
+    return { success: true };
   },
 };

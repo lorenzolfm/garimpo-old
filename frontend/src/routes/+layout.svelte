@@ -33,7 +33,7 @@
         </span>
       </div>
 
-      {#if data.admin && !data.admin.mustChangePassword}
+      {#if data.admin?.status === "authenticated"}
         <div class="flex flex-wrap items-center gap-6">
           <nav class="flex flex-wrap items-center gap-5 text-sm" aria-label="Main navigation">
             {#each navItems as item (item.href)}
@@ -61,7 +61,7 @@
             </button>
           </form>
         </div>
-      {:else if data.admin?.mustChangePassword}
+      {:else if data.admin?.status === "must_change_password"}
         <div class="flex items-center gap-4">
           <span
             class="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 font-mono

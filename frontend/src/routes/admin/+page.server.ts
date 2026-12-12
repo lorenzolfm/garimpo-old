@@ -5,52 +5,58 @@ import {
   listCrons,
   listPasskeys,
   listPermissions,
+  readFormString,
+  requireAuthenticatedSession,
   setCronEnabled,
   type CronSummary,
   type PasskeySummary,
   type PermissionSummary,
 } from "$lib/server/auth";
 import { describeGrpcError, grpcStatusToHttp } from "$lib/server/grpc";
-import { fail, redirect } from "@sveltejs/kit";
+import { fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
 type LoadResult<T> =
-  | { ok: true; items: T[] }
-  | { ok: false; forbidden: boolean; requiredPermission?: string; message: string };
+  | { status: "ok"; items: T[]; truncated: boolean }
+  | { status: "forbidden"; requiredPermission: string | null; message: string }
+  | { status: "error"; message: string };
 
 async function loadSection<T>(
-  loader: () => Promise<T[]>,
-  requiredPermission?: string,
+  loader: () => Promise<{ items: T[]; truncated: boolean }>,
+  requiredPermission: string | null = null,
 ): Promise<LoadResult<T>> {
   try {
-    const items = await loader();
-    return { ok: true, items };
+    const result = await loader();
+    return { status: "ok", items: result.items, truncated: result.truncated };
   } catch (caught) {
     const info = describeGrpcError(caught);
+    if (info.isPermissionDenied) {
+      return {
+        status: "forbidden",
+        requiredPermission,
+        message: info.message,
+      };
+    }
     return {
-      ok: false,
-      forbidden: info.isPermissionDenied,
-      requiredPermission: info.isPermissionDenied ? requiredPermission : undefined,
+      status: "error",
       message: info.message,
     };
   }
 }
 
 export const load: PageServerLoad = async ({ locals }) => {
-  if (!locals.admin || !locals.sessionToken) {
-    redirect(303, "/login");
-  }
-  if (locals.admin.mustChangePassword) {
-    redirect(303, "/admin/password");
-  }
-
-  const token = locals.sessionToken;
-  const publicId = locals.admin.publicId;
+  const { token, publicId } = requireAuthenticatedSession(locals);
 
   const [passkeys, permissions, crons] = await Promise.all([
-    loadSection<PasskeySummary>(() => listPasskeys(token)),
+    loadSection<PasskeySummary>(async () => ({
+      items: await listPasskeys(token),
+      truncated: false,
+    })),
     loadSection<PermissionSummary>(() => listPermissions(token, publicId), LIST_PERMISSIONS_METHOD),
-    loadSection<CronSummary>(() => listCrons(token), LIST_CRONS_METHOD),
+    loadSection<CronSummary>(
+      async () => ({ items: await listCrons(token), truncated: false }),
+      LIST_CRONS_METHOD,
+    ),
   ]);
 
   return {
@@ -63,16 +69,11 @@ export const load: PageServerLoad = async ({ locals }) => {
 
 export const actions: Actions = {
   toggleCron: async ({ request, locals }) => {
-    if (!locals.admin || !locals.sessionToken) {
-      redirect(303, "/login");
-    }
-    if (locals.admin.mustChangePassword) {
-      redirect(303, "/admin/password");
-    }
+    const { token } = requireAuthenticatedSession(locals);
 
     const formData = await request.formData();
-    const key = String(formData.get("key") ?? "").trim();
-    const enabledRaw = String(formData.get("enabled") ?? "").trim();
+    const key = readFormString(formData, "key").trim();
+    const enabledRaw = readFormString(formData, "enabled").trim();
     if (!key || (enabledRaw !== "true" && enabledRaw !== "false")) {
       return fail(400, {
         cronError: "Invalid cron toggle request.",
@@ -84,7 +85,7 @@ export const actions: Actions = {
 
     const enabled = enabledRaw === "true";
     try {
-      await setCronEnabled(locals.sessionToken, key, enabled);
+      await setCronEnabled(token, key, enabled);
       return {
         cronSuccess: true,
         cronKey: key,

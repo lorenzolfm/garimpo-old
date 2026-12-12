@@ -1,6 +1,7 @@
 import {
-  base64UrlToBytes,
   finishPasskeySignIn,
+  isPlainObject,
+  parsePasskeyAssertion,
   safeRedirectTarget,
   setSessionCookie,
 } from "$lib/server/auth";
@@ -8,50 +9,31 @@ import { describeGrpcError, grpcStatusToHttp } from "$lib/server/grpc";
 import { json } from "@sveltejs/kit";
 import type { RequestHandler } from "./$types";
 
-interface PasskeyFinishBody {
-  next?: string;
-  assertion?: {
-    challenge?: string;
-    credentialId?: string;
-    clientDataJson?: string;
-    authenticatorData?: string;
-    signature?: string;
-    userHandle?: string;
-  };
-}
-
 export const POST: RequestHandler = async ({ request, cookies, url }) => {
-  let body: PasskeyFinishBody;
+  let body: unknown;
   try {
-    body = (await request.json()) as PasskeyFinishBody;
+    body = await request.json();
   } catch {
     return json({ error: "Invalid request payload." }, { status: 400 });
   }
 
-  const assertion = body.assertion;
-  if (
-    !assertion?.challenge ||
-    !assertion.credentialId ||
-    !assertion.clientDataJson ||
-    !assertion.authenticatorData ||
-    !assertion.signature
-  ) {
-    return json({ error: "Incomplete passkey assertion." }, { status: 400 });
+  if (!isPlainObject(body)) {
+    return json({ error: "Invalid request payload." }, { status: 400 });
   }
 
+  const parsedAssertion = parsePasskeyAssertion(body.assertion);
+  if (!parsedAssertion.ok) {
+    return json({ error: parsedAssertion.error }, { status: 400 });
+  }
+
+  const next = typeof body.next === "string" ? body.next : undefined;
+
   try {
-    const response = await finishPasskeySignIn({
-      challenge: base64UrlToBytes(assertion.challenge),
-      credentialId: base64UrlToBytes(assertion.credentialId),
-      clientDataJson: base64UrlToBytes(assertion.clientDataJson),
-      authenticatorData: base64UrlToBytes(assertion.authenticatorData),
-      signature: base64UrlToBytes(assertion.signature),
-      userHandle: assertion.userHandle ? base64UrlToBytes(assertion.userHandle) : undefined,
-    });
+    const response = await finishPasskeySignIn(parsedAssertion.assertion);
     setSessionCookie(cookies, response.sessionToken, url, request);
     const redirectTo = response.passwordMustChange
       ? "/admin/password"
-      : safeRedirectTarget(body.next, "/admin");
+      : safeRedirectTarget(next, "/admin");
     return json({ redirectTo });
   } catch (caught) {
     const info = describeGrpcError(caught);

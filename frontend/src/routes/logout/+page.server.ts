@@ -1,4 +1,5 @@
 import { clearSessionCookie, getSessionToken, signOut } from "$lib/server/auth";
+import { describeGrpcError } from "$lib/server/grpc";
 import { redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
@@ -12,9 +13,11 @@ export const actions: Actions = {
     if (token) {
       try {
         await signOut(token);
-      } catch {
-        clearSessionCookie(cookies, url, request);
-        redirect(303, "/login");
+      } catch (caught) {
+        const info = describeGrpcError(caught);
+        if (!info.isUnauthenticated) {
+          console.error(`SignOut RPC failed (${info.code}): ${info.message}`);
+        }
       }
     }
     clearSessionCookie(cookies, url, request);

@@ -1,5 +1,5 @@
 export function formatDuration(seconds: number | null): string {
-  if (seconds === null || !Number.isFinite(seconds)) {
+  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) {
     return "—";
   }
   const whole = Math.round(seconds);
