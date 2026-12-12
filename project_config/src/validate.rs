@@ -393,7 +393,7 @@ fn is_valid_slug(value: &str) -> bool {
         return false;
     }
     let bytes = value.as_bytes();
-    assert_ne!(bytes, []);
+    assert_ne!(bytes, b"");
     assert!(bytes.len() <= SLUG_MAX_LEN);
     if !is_lower_alnum(bytes[0]) || !is_lower_alnum(bytes[bytes.len() - 1]) {
         return false;
@@ -419,7 +419,7 @@ fn is_valid_target_name(value: &str) -> bool {
         return false;
     }
     let bytes = value.as_bytes();
-    assert_ne!(bytes, []);
+    assert_ne!(bytes, b"");
     assert!(bytes.len() <= TARGET_NAME_MAX_LEN);
     if !bytes[0].is_ascii_lowercase() || !is_lower_alnum(bytes[bytes.len() - 1]) {
         return false;
@@ -460,12 +460,12 @@ fn is_valid_authority(authority: &str) -> bool {
     host.split('.').all(is_valid_host_label)
 }
 
-fn is_valid_host_label(label: &str) -> bool {
+pub(crate) fn is_valid_host_label(label: &str) -> bool {
     if label.is_empty() || label.len() > DNS_LABEL_MAX_LEN {
         return false;
     }
     let bytes = label.as_bytes();
-    assert_ne!(bytes, []);
+    assert_ne!(bytes, b"");
     assert!(bytes.len() <= DNS_LABEL_MAX_LEN);
     if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
         return false;
@@ -473,14 +473,14 @@ fn is_valid_host_label(label: &str) -> bool {
     bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
 }
 
-fn is_valid_port(port: &str) -> bool {
+pub(crate) fn is_valid_port(port: &str) -> bool {
     if port.starts_with('0') || !port.bytes().all(|byte| byte.is_ascii_digit()) {
         return false;
     }
     port.parse::<u16>().is_ok()
 }
 
-fn is_valid_url_path(path: &str) -> bool {
+pub(crate) fn is_valid_url_path(path: &str) -> bool {
     assert!(path.len() < REPO_URL_MAX_LEN);
     path.split('/').all(|segment| {
         !segment.is_empty()
@@ -495,7 +495,7 @@ const fn is_valid_url_path_byte(byte: u8) -> bool {
         && !matches!(byte, b'?' | b'#' | b'"' | b'\'' | b'<' | b'>' | b'`' | b'\\')
 }
 
-fn is_valid_branch(value: &str) -> bool {
+pub(crate) fn is_valid_branch(value: &str) -> bool {
     if value.len() > BRANCH_MAX_LEN {
         return false;
     }
@@ -575,7 +575,7 @@ fn is_valid_oci_path_segment(segment: &str) -> bool {
         return false;
     }
     let bytes = segment.as_bytes();
-    assert_ne!(bytes, []);
+    assert_ne!(bytes, b"");
     if !is_lower_alnum(bytes[0]) || !is_lower_alnum(bytes[bytes.len() - 1]) {
         return false;
     }
@@ -587,7 +587,7 @@ fn is_valid_oci_tag(value: &str) -> bool {
         return false;
     }
     let bytes = value.as_bytes();
-    assert_ne!(bytes, []);
+    assert_ne!(bytes, b"");
     assert!(bytes.len() <= OCI_TAG_MAX_LEN);
     if bytes[0] == b'.' || bytes[0] == b'-' {
         return false;
@@ -615,7 +615,7 @@ fn is_valid_oci_digest_algorithm(algorithm: &str) -> bool {
         return false;
     }
     let bytes = algorithm.as_bytes();
-    assert_ne!(bytes, []);
+    assert_ne!(bytes, b"");
     if !is_lower_alnum(bytes[0]) || !is_lower_alnum(bytes[bytes.len() - 1]) {
         return false;
     }
@@ -660,7 +660,7 @@ fn is_valid_nix_attr_segment(segment: &str) -> bool {
         return false;
     }
     let bytes = segment.as_bytes();
-    assert_ne!(bytes, []);
+    assert_ne!(bytes, b"");
     if !bytes[0].is_ascii_alphanumeric() && bytes[0] != b'_' {
         return false;
     }
@@ -672,7 +672,7 @@ fn is_valid_package_name(value: &str) -> bool {
         return false;
     }
     let bytes = value.as_bytes();
-    assert_ne!(bytes, []);
+    assert_ne!(bytes, b"");
     assert!(bytes.len() <= PACKAGE_NAME_MAX_LEN);
     if !bytes[0].is_ascii_alphabetic() {
         return false;
@@ -684,6 +684,6 @@ const fn is_lower_alnum(byte: u8) -> bool {
     byte.is_ascii_lowercase() || byte.is_ascii_digit()
 }
 
-const fn is_lower_hex(byte: u8) -> bool {
+pub(crate) const fn is_lower_hex(byte: u8) -> bool {
     byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')
 }
