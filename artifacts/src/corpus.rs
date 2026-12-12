@@ -112,6 +112,13 @@ impl MinimizationPolicy {
                 max: MIN_INTERVAL_SECONDS_LIMIT,
             });
         }
+        assert!(max_runs_since_merge > 0);
+        assert!(max_runs_since_merge <= MAX_RUNS_SINCE_MERGE_LIMIT);
+        assert!(max_entries > 0);
+        assert!(max_entries <= MAX_ENTRIES_LIMIT);
+        assert!(max_total_bytes > 0);
+        assert!(max_total_bytes <= MAX_TOTAL_BYTES_LIMIT);
+        assert!(min_interval_seconds <= MIN_INTERVAL_SECONDS_LIMIT);
         Ok(Self { max_runs_since_merge, max_entries, max_total_bytes, min_interval_seconds })
     }
 
@@ -148,6 +155,7 @@ impl Default for MinimizationPolicy {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawMinimizationPolicy {
     max_runs_since_merge: u32,
     max_entries: u64,
@@ -196,15 +204,37 @@ pub enum MinimizationTrigger {
 pub enum SkipReason {
     EmptyCorpus,
     BelowThresholds,
-    CooldownActive { remaining_seconds: u64 },
+    CooldownActive { remaining_seconds: std::num::NonZeroU64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MinimizationPlan {
-    pub source_corpus_dir: crate::layout::RelativePath,
-    pub staging_corpus_dir: crate::layout::RelativePath,
-    pub merge_control_file: crate::layout::RelativePath,
-    pub reasons: Vec<MinimizationTrigger>,
+    source_corpus_dir: crate::layout::RelativePath,
+    staging_corpus_dir: crate::layout::RelativePath,
+    merge_control_file: crate::layout::RelativePath,
+    reasons: Vec<MinimizationTrigger>,
+}
+
+impl MinimizationPlan {
+    #[must_use]
+    pub fn source_corpus_dir(&self) -> &crate::layout::RelativePath {
+        &self.source_corpus_dir
+    }
+
+    #[must_use]
+    pub fn staging_corpus_dir(&self) -> &crate::layout::RelativePath {
+        &self.staging_corpus_dir
+    }
+
+    #[must_use]
+    pub fn merge_control_file(&self) -> &crate::layout::RelativePath {
+        &self.merge_control_file
+    }
+
+    #[must_use]
+    pub fn reasons(&self) -> &[MinimizationTrigger] {
+        &self.reasons
+    }
 }
 
 #[must_use]
@@ -308,11 +338,19 @@ pub fn plan_minimization(
         let elapsed = now - last_minimized_at;
         if elapsed < min_interval {
             let remaining = min_interval.checked_sub(elapsed).unwrap_or(time::Duration::MAX);
+            assert!(remaining.is_positive());
             let whole = remaining.whole_seconds();
-            let extra = i64::from(remaining.subsec_nanoseconds() > 0);
+            let subsec_nanos = remaining.subsec_nanoseconds();
+            assert!(whole >= 0);
+            assert!(subsec_nanos >= 0);
+            let extra = i64::from(subsec_nanos > 0);
             let ceil_secs = whole.saturating_add(extra);
-            let remaining_seconds = u64::try_from(ceil_secs).unwrap_or(1).max(1);
-            assert!(remaining_seconds > 0);
+            let Ok(remaining_u64) = u64::try_from(ceil_secs) else {
+                unreachable!("positive remaining duration fits in u64");
+            };
+            let Some(remaining_seconds) = std::num::NonZeroU64::new(remaining_u64) else {
+                unreachable!("positive remaining duration rounds up to at least 1 second");
+            };
             return Ok(MinimizationDecision::Skip(SkipReason::CooldownActive {
                 remaining_seconds,
             }));
@@ -320,6 +358,7 @@ pub fn plan_minimization(
     }
 
     assert!((1..=3).contains(&reasons.len()));
+    assert!(reasons.windows(2).all(|pair| pair[0] < pair[1]));
     Ok(MinimizationDecision::Minimize(MinimizationPlan {
         source_corpus_dir,
         staging_corpus_dir,

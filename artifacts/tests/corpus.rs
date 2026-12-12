@@ -114,6 +114,28 @@ fn policy_validates_exact_bounds_and_serde_deserialization() {
         "min_interval_seconds": 60
     }"#;
     assert!(serde_json::from_str::<artifacts::corpus::MinimizationPolicy>(zero_json).is_err());
+
+    let unknown_field_json = r#"{
+        "max_runs_since_merge": 10,
+        "max_entries": 100,
+        "max_total_bytes": 1024,
+        "min_interval_seconds": 60,
+        "extra_field": 1
+    }"#;
+    assert!(
+        serde_json::from_str::<artifacts::corpus::MinimizationPolicy>(unknown_field_json).is_err()
+    );
+
+    let zero_cooldown_json = r#"{"cooldown_active":{"remaining_seconds":0}}"#;
+    assert!(serde_json::from_str::<artifacts::corpus::SkipReason>(zero_cooldown_json).is_err());
+
+    let valid_cooldown_json = r#"{"cooldown_active":{"remaining_seconds":42}}"#;
+    assert_eq!(
+        serde_json::from_str::<artifacts::corpus::SkipReason>(valid_cooldown_json).unwrap(),
+        artifacts::corpus::SkipReason::CooldownActive {
+            remaining_seconds: std::num::NonZeroU64::new(42).unwrap(),
+        },
+    );
 }
 
 #[test]
@@ -141,11 +163,11 @@ fn threshold_boundaries_trigger_exact_reasons() {
     let artifacts::corpus::MinimizationDecision::Minimize(plan) = decision else {
         panic!("expected Minimize for exact runs threshold");
     };
-    assert_eq!(plan.reasons, vec![artifacts::corpus::MinimizationTrigger::RunsThreshold]);
-    assert_eq!(plan.source_corpus_dir.as_str(), "projects/elo/corpus/parse_pgn");
-    assert_eq!(plan.staging_corpus_dir.as_str(), "projects/elo/corpus/.merge-run-001-parse_pgn");
+    assert_eq!(plan.reasons(), &[artifacts::corpus::MinimizationTrigger::RunsThreshold]);
+    assert_eq!(plan.source_corpus_dir().as_str(), "projects/elo/corpus/parse_pgn");
+    assert_eq!(plan.staging_corpus_dir().as_str(), "projects/elo/corpus/.merge-run-001-parse_pgn");
     assert_eq!(
-        plan.merge_control_file.as_str(),
+        plan.merge_control_file().as_str(),
         "projects/elo/corpus/.merge-run-001-parse_pgn.control",
     );
 
@@ -155,7 +177,7 @@ fn threshold_boundaries_trigger_exact_reasons() {
     let artifacts::corpus::MinimizationDecision::Minimize(plan) = decision else {
         panic!("expected Minimize for exact entry count threshold");
     };
-    assert_eq!(plan.reasons, vec![artifacts::corpus::MinimizationTrigger::EntryCountThreshold]);
+    assert_eq!(plan.reasons(), &[artifacts::corpus::MinimizationTrigger::EntryCountThreshold]);
 
     let bytes_exact = artifacts::corpus::CorpusStats { total_bytes: 4_096, ..below_all.clone() };
     let decision =
@@ -163,7 +185,7 @@ fn threshold_boundaries_trigger_exact_reasons() {
     let artifacts::corpus::MinimizationDecision::Minimize(plan) = decision else {
         panic!("expected Minimize for exact byte size threshold");
     };
-    assert_eq!(plan.reasons, vec![artifacts::corpus::MinimizationTrigger::ByteSizeThreshold]);
+    assert_eq!(plan.reasons(), &[artifacts::corpus::MinimizationTrigger::ByteSizeThreshold]);
 
     let all_exceeded = artifacts::corpus::CorpusStats {
         runs_since_last_merge: 25,
@@ -177,8 +199,8 @@ fn threshold_boundaries_trigger_exact_reasons() {
         panic!("expected Minimize when all thresholds exceeded");
     };
     assert_eq!(
-        plan.reasons,
-        vec![
+        plan.reasons(),
+        &[
             artifacts::corpus::MinimizationTrigger::RunsThreshold,
             artifacts::corpus::MinimizationTrigger::EntryCountThreshold,
             artifacts::corpus::MinimizationTrigger::ByteSizeThreshold,
@@ -241,7 +263,9 @@ fn cooldown_enforces_exact_interval_and_rounds_subsecond_remaining_up() {
     assert_eq!(
         artifacts::corpus::plan_minimization(policy, &stats, one_second_short, "run-020").unwrap(),
         artifacts::corpus::MinimizationDecision::Skip(
-            artifacts::corpus::SkipReason::CooldownActive { remaining_seconds: 1 },
+            artifacts::corpus::SkipReason::CooldownActive {
+                remaining_seconds: std::num::NonZeroU64::new(1).unwrap(),
+            },
         ),
     );
 
@@ -249,7 +273,9 @@ fn cooldown_enforces_exact_interval_and_rounds_subsecond_remaining_up() {
     assert_eq!(
         artifacts::corpus::plan_minimization(policy, &stats, half_second_short, "run-021").unwrap(),
         artifacts::corpus::MinimizationDecision::Skip(
-            artifacts::corpus::SkipReason::CooldownActive { remaining_seconds: 1 },
+            artifacts::corpus::SkipReason::CooldownActive {
+                remaining_seconds: std::num::NonZeroU64::new(1).unwrap(),
+            },
         ),
     );
 
@@ -262,7 +288,9 @@ fn cooldown_enforces_exact_interval_and_rounds_subsecond_remaining_up() {
     assert_eq!(
         artifacts::corpus::plan_minimization(policy, &stats, clock_skew_past, "run-023").unwrap(),
         artifacts::corpus::MinimizationDecision::Skip(
-            artifacts::corpus::SkipReason::CooldownActive { remaining_seconds: 3_610 },
+            artifacts::corpus::SkipReason::CooldownActive {
+                remaining_seconds: std::num::NonZeroU64::new(3_610).unwrap(),
+            },
         ),
     );
 
@@ -276,7 +304,9 @@ fn cooldown_enforces_exact_interval_and_rounds_subsecond_remaining_up() {
     assert_eq!(
         skewed_zero,
         artifacts::corpus::MinimizationDecision::Skip(
-            artifacts::corpus::SkipReason::CooldownActive { remaining_seconds: 10 },
+            artifacts::corpus::SkipReason::CooldownActive {
+                remaining_seconds: std::num::NonZeroU64::new(10).unwrap(),
+            },
         ),
     );
 }
@@ -343,7 +373,7 @@ fn invalid_paths_and_overlong_staging_segments_are_rejected_even_when_below_thre
     let artifacts::corpus::MinimizationDecision::Minimize(plan) = decision else {
         panic!("expected exact max control segment length to succeed");
     };
-    assert_eq!(plan.merge_control_file.file_name().len(), artifacts::layout::SEGMENT_BYTES_MAX);
+    assert_eq!(plan.merge_control_file().file_name().len(), artifacts::layout::SEGMENT_BYTES_MAX);
 
     stats.target = "t1234".to_owned();
     assert_eq!(
@@ -384,25 +414,28 @@ fn staging_and_control_paths_never_collide_with_source_corpus() {
         };
         let corpus_root =
             artifacts::layout::RelativePath::parse(&format!("projects/{project}/corpus")).unwrap();
-        assert_eq!(plan.source_corpus_dir.as_str(), format!("projects/{project}/corpus/{target}"));
         assert_eq!(
-            plan.staging_corpus_dir.as_str(),
+            plan.source_corpus_dir().as_str(),
+            format!("projects/{project}/corpus/{target}")
+        );
+        assert_eq!(
+            plan.staging_corpus_dir().as_str(),
             format!("projects/{project}/corpus/.merge-{run_id}-{target}"),
         );
         assert_eq!(
-            plan.merge_control_file.as_str(),
+            plan.merge_control_file().as_str(),
             format!("projects/{project}/corpus/.merge-{run_id}-{target}.control"),
         );
-        assert!(plan.source_corpus_dir.starts_with_dir(&corpus_root));
-        assert!(plan.staging_corpus_dir.starts_with_dir(&corpus_root));
-        assert!(plan.merge_control_file.starts_with_dir(&corpus_root));
-        assert_ne!(plan.source_corpus_dir, plan.staging_corpus_dir);
-        assert_ne!(plan.source_corpus_dir, plan.merge_control_file);
-        assert_ne!(plan.staging_corpus_dir, plan.merge_control_file);
-        assert!(!plan.staging_corpus_dir.starts_with_dir(&plan.source_corpus_dir));
-        assert!(!plan.source_corpus_dir.starts_with_dir(&plan.staging_corpus_dir));
-        assert!(!plan.merge_control_file.starts_with_dir(&plan.source_corpus_dir));
-        assert!(!plan.merge_control_file.starts_with_dir(&plan.staging_corpus_dir));
+        assert!(plan.source_corpus_dir().starts_with_dir(&corpus_root));
+        assert!(plan.staging_corpus_dir().starts_with_dir(&corpus_root));
+        assert!(plan.merge_control_file().starts_with_dir(&corpus_root));
+        assert_ne!(plan.source_corpus_dir(), plan.staging_corpus_dir());
+        assert_ne!(plan.source_corpus_dir(), plan.merge_control_file());
+        assert_ne!(plan.staging_corpus_dir(), plan.merge_control_file());
+        assert!(!plan.staging_corpus_dir().starts_with_dir(plan.source_corpus_dir()));
+        assert!(!plan.source_corpus_dir().starts_with_dir(plan.staging_corpus_dir()));
+        assert!(!plan.merge_control_file().starts_with_dir(plan.source_corpus_dir()));
+        assert!(!plan.merge_control_file().starts_with_dir(plan.staging_corpus_dir()));
         Ok(())
     });
     assert!(result.is_ok(), "{result:?}");

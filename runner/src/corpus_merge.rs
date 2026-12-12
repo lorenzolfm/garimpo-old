@@ -6,6 +6,7 @@ pub const MERGE_PATH_BYTES_MAX: usize = 4_096;
 pub const MERGE_SEGMENT_BYTES_MAX: usize = 255;
 pub const BINARY_PATH_BYTES_MAX: usize = 1_024;
 pub const STAGING_DIR_PREFIX: &str = ".merge-";
+pub const MERGE_CONTROL_SUFFIX: &str = ".control";
 pub const MERGE_FLAG: &str = "-merge=1";
 pub const MERGE_CONTROL_FILE_FLAG_PREFIX: &str = "-merge_control_file=";
 
@@ -17,9 +18,11 @@ const _: () = assert!(
 );
 const _: () = assert!(MERGE_SEGMENT_BYTES_MAX <= MERGE_PATH_BYTES_MAX);
 const _: () = assert!(BINARY_PATH_BYTES_MAX <= MERGE_PATH_BYTES_MAX);
-const _: () = assert!(STAGING_DIR_PREFIX.len() < MERGE_SEGMENT_BYTES_MAX);
+const _: () =
+    assert!(STAGING_DIR_PREFIX.len() + MERGE_CONTROL_SUFFIX.len() < MERGE_SEGMENT_BYTES_MAX);
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CorpusMergeRequest {
     pub run_id: uuid::Uuid,
     pub project_slug: String,
@@ -43,6 +46,11 @@ pub fn build_merge_run_spec(
     validate_slug_component("project_slug", &request.project_slug)?;
     validate_slug_component("target_name", &request.target_name)?;
     crate::spec::validate_data_mount_path(&request.data_mount_path)?;
+    validate_normalized_abs_path(
+        "data_mount_path",
+        &request.data_mount_path,
+        crate::spec::DATA_MOUNT_PATH_BYTES_MAX,
+    )?;
 
     if request.image.starts_with('-') {
         return Err(crate::error::RunnerError::InvalidSpec {
@@ -56,6 +64,16 @@ pub fn build_merge_run_spec(
     let corpus_root =
         format!("{}/projects/{}/corpus", request.data_mount_path, request.project_slug);
     let expected_source = format!("{corpus_root}/{}", request.target_name);
+    let expected_staging_simple = format!(
+        "{corpus_root}/{STAGING_DIR_PREFIX}{}-{}",
+        request.run_id.simple(),
+        request.target_name,
+    );
+    let expected_staging_hyphenated = format!(
+        "{corpus_root}/{STAGING_DIR_PREFIX}{}-{}",
+        request.run_id.hyphenated(),
+        request.target_name,
+    );
 
     validate_corpus_path(
         "source_corpus_path",
@@ -74,31 +92,34 @@ pub fn build_merge_run_spec(
         &request.staging_corpus_path,
         &request.data_mount_path,
     )?;
-    validate_staging_sibling("staging_corpus_path", &request.staging_corpus_path, &corpus_root)?;
-
-    if is_same_or_inside(&request.staging_corpus_path, &request.source_corpus_path)
-        || is_same_or_inside(&request.source_corpus_path, &request.staging_corpus_path)
+    if request.staging_corpus_path != expected_staging_simple
+        && request.staging_corpus_path != expected_staging_hyphenated
     {
         return Err(crate::error::RunnerError::InvalidSpec {
             field: "staging_corpus_path",
-            reason: "staging path must be disjoint from source_corpus_path".to_owned(),
+            reason: format!(
+                "must equal canonical run staging path '{expected_staging_simple}' or \
+                 '{expected_staging_hyphenated}'"
+            ),
         });
     }
 
+    assert!(!is_same_or_inside(&request.staging_corpus_path, &request.source_corpus_path));
+    assert!(!is_same_or_inside(&request.source_corpus_path, &request.staging_corpus_path));
+
     if let Some(control_path) = &request.merge_control_file {
         validate_corpus_path("merge_control_file", control_path, &request.data_mount_path)?;
-        validate_staging_sibling("merge_control_file", control_path, &corpus_root)?;
-        if is_same_or_inside(control_path, &request.source_corpus_path)
-            || is_same_or_inside(&request.source_corpus_path, control_path)
-            || is_same_or_inside(control_path, &request.staging_corpus_path)
-            || is_same_or_inside(&request.staging_corpus_path, control_path)
-        {
+        let expected_control = format!("{}{MERGE_CONTROL_SUFFIX}", request.staging_corpus_path);
+        if *control_path != expected_control {
             return Err(crate::error::RunnerError::InvalidSpec {
                 field: "merge_control_file",
-                reason: "merge control file must be disjoint from source and staging directories"
-                    .to_owned(),
+                reason: format!("must equal staging control path '{expected_control}'"),
             });
         }
+        assert!(!is_same_or_inside(control_path, &request.source_corpus_path));
+        assert!(!is_same_or_inside(&request.source_corpus_path, control_path));
+        assert!(!is_same_or_inside(control_path, &request.staging_corpus_path));
+        assert!(!is_same_or_inside(&request.staging_corpus_path, control_path));
     }
 
     let mut args = Vec::with_capacity(4);
@@ -127,9 +148,15 @@ pub fn build_merge_run_spec(
 
     spec.validate_for_k8s(&request.budget)?;
 
+    let expected_args_len = if request.merge_control_file.is_some() { 4 } else { 3 };
     assert_eq!(spec.command.len(), 1);
+    assert_eq!(spec.args.len(), expected_args_len);
     assert_eq!(spec.args.first().map(String::as_str), Some(MERGE_FLAG));
-    assert!(spec.args.len() == 3 || spec.args.len() == 4);
+    assert_eq!(
+        spec.args.get(expected_args_len - 2).map(String::as_str),
+        Some(request.staging_corpus_path.as_str()),
+    );
+    assert_eq!(spec.args.last().map(String::as_str), Some(request.source_corpus_path.as_str()));
     assert_ne!(request.source_corpus_path, request.staging_corpus_path);
     Ok(spec)
 }
@@ -138,6 +165,7 @@ fn validate_slug_component(
     field: &'static str,
     value: &str,
 ) -> Result<(), crate::error::RunnerError> {
+    assert_ne!(field, "");
     if value.is_empty() {
         return Err(crate::error::RunnerError::InvalidSpec {
             field,
@@ -150,7 +178,7 @@ fn validate_slug_component(
             reason: format!("must be at most {MERGE_SEGMENT_BYTES_MAX} bytes"),
         });
     }
-    if value == "." || value == ".." || value.starts_with('.') || value.starts_with('-') {
+    if value.starts_with('.') || value.starts_with('-') {
         return Err(crate::error::RunnerError::InvalidSpec {
             field,
             reason: "must not be a traversal segment or start with '.' or '-'".to_owned(),
@@ -163,6 +191,8 @@ fn validate_slug_component(
             reason: "must contain only ASCII alphanumeric characters, '-', '_', or '.'".to_owned(),
         });
     }
+    assert_ne!(value, "");
+    assert!(value.len() <= MERGE_SEGMENT_BYTES_MAX);
     Ok(())
 }
 
@@ -171,6 +201,9 @@ fn validate_normalized_abs_path(
     path: &str,
     max_len: usize,
 ) -> Result<(), crate::error::RunnerError> {
+    assert_ne!(field, "");
+    assert!(max_len >= 2);
+    assert!(max_len <= MERGE_PATH_BYTES_MAX);
     if !path.starts_with('/') {
         return Err(crate::error::RunnerError::InvalidSpec {
             field,
@@ -195,13 +228,9 @@ fn validate_normalized_abs_path(
             reason: format!("must be at most {max_len} bytes"),
         });
     }
-    if path.chars().any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\') {
-        return Err(crate::error::RunnerError::InvalidSpec {
-            field,
-            reason: "must not contain control characters, whitespace, or '\\'".to_owned(),
-        });
-    }
-    let remainder = path.strip_prefix('/').unwrap_or("");
+    let Some(remainder) = path.strip_prefix('/') else {
+        unreachable!("validated leading '/'");
+    };
     for segment in remainder.split('/') {
         if segment.is_empty() || segment == "." || segment == ".." {
             return Err(crate::error::RunnerError::InvalidSpec {
@@ -216,7 +245,21 @@ fn validate_normalized_abs_path(
                 reason: format!("path segment exceeds {MERGE_SEGMENT_BYTES_MAX} bytes"),
             });
         }
+        if !segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'))
+        {
+            return Err(crate::error::RunnerError::InvalidSpec {
+                field,
+                reason: "path segments must contain only ASCII alphanumeric characters, '-', '_', \
+                         '.', or '+'"
+                    .to_owned(),
+            });
+        }
     }
+    assert!(path.starts_with('/'));
+    assert!(!path.ends_with('/'));
+    assert!(path.len() <= max_len);
     Ok(())
 }
 
@@ -237,6 +280,8 @@ fn validate_binary_path(
             reason: "must not execute a binary from writable data mount".to_owned(),
         });
     }
+    assert!(!is_same_or_inside(binary_path, "/tmp"));
+    assert!(!is_same_or_inside(binary_path, data_mount_path));
     Ok(())
 }
 
@@ -245,6 +290,7 @@ fn validate_corpus_path(
     path: &str,
     data_mount_path: &str,
 ) -> Result<(), crate::error::RunnerError> {
+    assert_ne!(field, "");
     validate_normalized_abs_path(field, path, MERGE_PATH_BYTES_MAX)?;
     if !is_strictly_inside(path, data_mount_path) {
         return Err(crate::error::RunnerError::InvalidSpec {
@@ -252,44 +298,7 @@ fn validate_corpus_path(
             reason: format!("must be strictly inside data mount '{data_mount_path}'"),
         });
     }
-    Ok(())
-}
-
-fn validate_staging_sibling(
-    field: &'static str,
-    path: &str,
-    corpus_root: &str,
-) -> Result<(), crate::error::RunnerError> {
-    let Some((parent, leaf)) = path.rsplit_once('/') else {
-        return Err(crate::error::RunnerError::InvalidSpec {
-            field,
-            reason: "must have a parent directory".to_owned(),
-        });
-    };
-    if parent != corpus_root {
-        return Err(crate::error::RunnerError::InvalidSpec {
-            field,
-            reason: format!("must be a direct child of '{corpus_root}'"),
-        });
-    }
-    let Some(suffix) = leaf.strip_prefix(STAGING_DIR_PREFIX) else {
-        return Err(crate::error::RunnerError::InvalidSpec {
-            field,
-            reason: format!("leaf name must start with '{STAGING_DIR_PREFIX}'"),
-        });
-    };
-    if suffix.is_empty()
-        || !suffix
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
-        return Err(crate::error::RunnerError::InvalidSpec {
-            field,
-            reason: "staging suffix must be non-empty and contain only ASCII alphanumeric \
-                     characters, '-', '_', or '.'"
-                .to_owned(),
-        });
-    }
+    assert!(is_strictly_inside(path, data_mount_path));
     Ok(())
 }
 
@@ -298,5 +307,8 @@ fn is_same_or_inside(path: &str, prefix: &str) -> bool {
 }
 
 fn is_strictly_inside(path: &str, prefix: &str) -> bool {
+    assert!(prefix.starts_with('/'));
+    assert_ne!(prefix, "/");
+    assert!(!prefix.ends_with('/'));
     path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
 }

@@ -157,6 +157,25 @@ fn merge_run_spec_includes_control_file_flag_when_configured() {
             request.source_corpus_path,
         ]),
     );
+
+    let mut hyphenated = sample_request();
+    hyphenated.staging_corpus_path =
+        format!("/data/projects/elo/corpus/.merge-{}-cbor_reader", hyphenated.run_id.hyphenated());
+    hyphenated.merge_control_file = Some(format!("{}.control", hyphenated.staging_corpus_path));
+    let hyphenated_spec = runner::build_merge_run_spec(&hyphenated).unwrap();
+    assert_eq!(
+        hyphenated_spec.args,
+        vec![
+            "-merge=1".to_owned(),
+            format!("-merge_control_file={}.control", hyphenated.staging_corpus_path),
+            hyphenated.staging_corpus_path,
+            hyphenated.source_corpus_path,
+        ],
+    );
+
+    let mut nix_binary = sample_request();
+    nix_binary.binary_path = "/nix/store/abc123-elo-fuzz+1.0/bin/cbor_reader".to_owned();
+    assert!(runner::build_merge_run_spec(&nix_binary).is_ok());
 }
 
 #[test]
@@ -174,6 +193,14 @@ fn rejects_invalid_binary_paths_and_writable_mount_executables() {
         "/usr/local/bin/cbor\0reader",
         "/usr/local/bin/cbor\nreader",
         "/usr/local/bin\\cbor_reader",
+        "/usr/local/bin/cbor;id",
+        "/usr/local/bin/cbor|cat",
+        "/usr/local/bin/cbor&id",
+        "/usr/local/bin/$(id)",
+        "/usr/local/bin/`id`",
+        "/usr/local/bin/cbor'quote",
+        "/usr/local/bin/cbor\"quote",
+        "/usr/local/bin/cbor*glob",
         "/tmp",
         "/tmp/cbor_reader",
         "/data",
@@ -236,25 +263,29 @@ fn rejects_unsafe_source_staging_and_control_paths() {
         );
     }
 
+    let base = sample_request();
+    let other_run = uuid::Uuid::from_u128(0x0193_a1b2_c3d4_7000_8000_9999_9999_9999);
     let bad_stagings = [
-        "",
-        "/data",
-        "/data/projects/elo/corpus",
-        "/data/projects/elo/corpus/cbor_reader",
-        "/data/projects/elo/corpus/cbor_reader/.merge-1",
-        "/data/projects/elo/corpus/other_live_target",
-        "/data/projects/elo/corpus/.merge-",
-        "/data/projects/elo/corpus/.merge-has space",
-        "/data/projects/elo/corpus/.merge-bad/nested",
-        "/data/projects/elo/crashes/.merge-1",
-        "/data/projects/other/corpus/.merge-1",
-        "/tmp/.merge-1",
-        "/data/projects/elo/corpus/.merge-1/",
-        "/data/projects/elo/corpus/../corpus/.merge-1",
+        String::new(),
+        "/data".to_owned(),
+        "/data/projects/elo/corpus".to_owned(),
+        "/data/projects/elo/corpus/cbor_reader".to_owned(),
+        "/data/projects/elo/corpus/cbor_reader/.merge-1".to_owned(),
+        "/data/projects/elo/corpus/other_live_target".to_owned(),
+        "/data/projects/elo/corpus/.merge-".to_owned(),
+        "/data/projects/elo/corpus/.merge-has space".to_owned(),
+        "/data/projects/elo/corpus/.merge-bad/nested".to_owned(),
+        "/data/projects/elo/crashes/.merge-1".to_owned(),
+        "/data/projects/other/corpus/.merge-1".to_owned(),
+        "/tmp/.merge-1".to_owned(),
+        "/data/projects/elo/corpus/.merge-1/".to_owned(),
+        "/data/projects/elo/corpus/../corpus/.merge-1".to_owned(),
+        format!("/data/projects/elo/corpus/.merge-{}-cbor_reader", other_run.simple()),
+        format!("/data/projects/elo/corpus/.merge-{}-other_target", base.run_id.simple()),
     ];
     for bad in bad_stagings {
         let mut request = sample_request();
-        request.staging_corpus_path = bad.to_owned();
+        request.staging_corpus_path = bad.clone();
         assert!(
             matches!(
                 runner::build_merge_run_spec(&request),
@@ -264,7 +295,6 @@ fn rejects_unsafe_source_staging_and_control_paths() {
         );
     }
 
-    let base = sample_request();
     let bad_controls = [
         String::new(),
         base.source_corpus_path.clone(),
@@ -275,6 +305,9 @@ fn rejects_unsafe_source_staging_and_control_paths() {
         "/data/projects/elo/corpus/.merge-".to_owned(),
         "/data/projects/other/corpus/.merge-1.control".to_owned(),
         "/tmp/.merge-1.control".to_owned(),
+        format!("/data/projects/elo/corpus/.merge-{}-cbor_reader.control", other_run.simple()),
+        format!("/data/projects/elo/corpus/.merge-{}-other_target.control", base.run_id.simple()),
+        format!("{}.other", base.staging_corpus_path),
     ];
     for bad in bad_controls {
         let mut request = sample_request();
@@ -285,6 +318,21 @@ fn rejects_unsafe_source_staging_and_control_paths() {
                 Err(runner::RunnerError::InvalidSpec { field: "merge_control_file", .. }),
             ),
             "expected merge_control_file {bad:?} to be rejected",
+        );
+    }
+
+    for bad_mount in ["/data;id", "/data$(id)", "/data\\evil"] {
+        let mut request = sample_request();
+        request.data_mount_path = bad_mount.to_owned();
+        request.source_corpus_path = format!("{bad_mount}/projects/elo/corpus/cbor_reader");
+        request.staging_corpus_path =
+            format!("{bad_mount}/projects/elo/corpus/.merge-{}-cbor_reader", base.run_id.simple());
+        assert!(
+            matches!(
+                runner::build_merge_run_spec(&request),
+                Err(runner::RunnerError::InvalidSpec { field: "data_mount_path", .. }),
+            ),
+            "expected data_mount_path {bad_mount:?} to be rejected",
         );
     }
 }
@@ -351,4 +399,8 @@ fn rejects_invalid_slugs_images_and_over_budget_resources() {
         runner::build_merge_run_spec(&over_deadline),
         Err(runner::RunnerError::InvalidSpec { field: "deadline_seconds", .. }),
     ));
+
+    let mut request_value = serde_json::to_value(sample_request()).unwrap();
+    request_value["unknown_field"] = serde_json::json!(true);
+    assert!(serde_json::from_value::<runner::CorpusMergeRequest>(request_value).is_err());
 }
