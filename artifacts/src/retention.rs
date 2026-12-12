@@ -166,11 +166,11 @@ pub fn plan_pruning(
             });
 
             for (_, index) in budget_candidates {
+                decisions[index] = Some(PruneReason::StorageBudgetExceeded);
+                remaining_bytes -= u128::from(artifacts[index].size_bytes);
                 if remaining_bytes <= max_total_bytes_u128 {
                     break;
                 }
-                decisions[index] = Some(PruneReason::StorageBudgetExceeded);
-                remaining_bytes -= u128::from(artifacts[index].size_bytes);
             }
         }
     }

@@ -39,6 +39,8 @@ fn layout_builds_canonical_paths_and_hashes_crash_bytes() {
         abc_digest.as_str(),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
+    assert_eq!(AsRef::<str>::as_ref(&abc_digest), abc_digest.as_str());
+    assert_eq!(format!("{}", artifacts::libfuzzer::CrashKind::Panic), "panic");
 
     let crash_path = layout
         .crash_artifact_for_bytes(
@@ -92,17 +94,76 @@ fn relative_path_and_layout_reject_traversal_and_unsafe_inputs() {
         );
     }
 
-    let long_segment = "a".repeat(artifacts::layout::SEGMENT_BYTES_MAX + 1);
-    assert!(matches!(
-        artifacts::layout::RelativePath::parse(&long_segment),
-        Err(artifacts::layout::PathError::TooLong { .. })
-    ));
+    let max_segment = "a".repeat(artifacts::layout::SEGMENT_BYTES_MAX);
+    assert_eq!(artifacts::layout::RelativePath::parse(&max_segment).unwrap().as_str(), max_segment);
+    assert_eq!(
+        artifacts::layout::RelativePath::parse("dir/file name.txt").unwrap().as_str(),
+        "dir/file name.txt"
+    );
 
-    for bad_slug in [
-        "", ".", "..", ".hidden", "-flag", "--merge", "../elo", "elo/sub", "elo\\sub", "elo\0",
-        "elo bad",
+    let long_segment = "a".repeat(artifacts::layout::SEGMENT_BYTES_MAX + 1);
+    assert_eq!(
+        artifacts::layout::RelativePath::parse(&long_segment),
+        Err(artifacts::layout::PathError::TooLong {
+            len: artifacts::layout::SEGMENT_BYTES_MAX + 1,
+            max: artifacts::layout::SEGMENT_BYTES_MAX,
+        })
+    );
+
+    let sixteen_segments = vec!["a".repeat(254); 16].join("/");
+    let max_path = format!("{sixteen_segments}/{}", "b".repeat(16));
+    assert_eq!(max_path.len(), artifacts::layout::PATH_BYTES_MAX);
+    assert_eq!(artifacts::layout::RelativePath::parse(&max_path).unwrap().as_str(), max_path);
+    let over_max_path = format!("{sixteen_segments}/{}", "b".repeat(17));
+    assert_eq!(over_max_path.len(), artifacts::layout::PATH_BYTES_MAX + 1);
+    assert_eq!(
+        artifacts::layout::RelativePath::parse(&over_max_path),
+        Err(artifacts::layout::PathError::TooLong {
+            len: artifacts::layout::PATH_BYTES_MAX + 1,
+            max: artifacts::layout::PATH_BYTES_MAX,
+        })
+    );
+
+    let prefix_path = artifacts::layout::RelativePath::parse(&sixteen_segments).unwrap();
+    let fit_suffix = artifacts::layout::RelativePath::parse(&"b".repeat(16)).unwrap();
+    let over_suffix = artifacts::layout::RelativePath::parse(&"b".repeat(17)).unwrap();
+    assert_eq!(
+        prefix_path.join_relative(&fit_suffix).unwrap().as_str().len(),
+        artifacts::layout::PATH_BYTES_MAX
+    );
+    assert_eq!(
+        prefix_path.join_relative(&over_suffix),
+        Err(artifacts::layout::PathError::TooLong {
+            len: artifacts::layout::PATH_BYTES_MAX + 1,
+            max: artifacts::layout::PATH_BYTES_MAX,
+        })
+    );
+
+    assert!(artifacts::layout::Layout::for_project(&max_segment).is_ok());
+    assert_eq!(
+        artifacts::layout::Layout::for_project(&long_segment),
+        Err(artifacts::layout::PathError::TooLong {
+            len: artifacts::layout::SEGMENT_BYTES_MAX + 1,
+            max: artifacts::layout::SEGMENT_BYTES_MAX,
+        })
+    );
+
+    for (bad_slug, expected) in [
+        ("", artifacts::layout::PathError::Empty),
+        (".", artifacts::layout::PathError::TraversalSegment),
+        ("..", artifacts::layout::PathError::TraversalSegment),
+        (".hidden", artifacts::layout::PathError::InvalidComponent { field: "project_slug" }),
+        ("-flag", artifacts::layout::PathError::InvalidComponent { field: "project_slug" }),
+        ("--merge", artifacts::layout::PathError::InvalidComponent { field: "project_slug" }),
+        ("../elo", artifacts::layout::PathError::InvalidComponent { field: "project_slug" }),
+        ("elo/sub", artifacts::layout::PathError::InvalidComponent { field: "project_slug" }),
+        ("elo\\sub", artifacts::layout::PathError::ContainsBackslash),
+        ("elo\0", artifacts::layout::PathError::ContainsNul),
+        ("elo\nbad", artifacts::layout::PathError::ControlCharacter),
+        ("elo\x7fbad", artifacts::layout::PathError::ControlCharacter),
+        ("elo bad", artifacts::layout::PathError::InvalidComponent { field: "project_slug" }),
     ] {
-        assert!(artifacts::layout::Layout::for_project(bad_slug).is_err(), "{bad_slug:?}");
+        assert_eq!(artifacts::layout::Layout::for_project(bad_slug), Err(expected), "{bad_slug:?}");
     }
 
     let layout = artifacts::layout::Layout::for_project("elo").unwrap();
@@ -110,7 +171,43 @@ fn relative_path_and_layout_reject_traversal_and_unsafe_inputs() {
     assert!(layout.corpus_dir("-flag").is_err());
     assert!(layout.run_log("run/1").is_err());
     assert!(layout.run_log("-rf").is_err());
+    let max_run_id = "r".repeat(artifacts::layout::SEGMENT_BYTES_MAX - ".log".len());
+    assert!(layout.run_log(&max_run_id).is_ok());
+    let over_run_id = "r".repeat(artifacts::layout::SEGMENT_BYTES_MAX - ".log".len() + 1);
+    assert_eq!(
+        layout.run_log(&over_run_id),
+        Err(artifacts::layout::PathError::TooLong {
+            len: artifacts::layout::SEGMENT_BYTES_MAX + 1,
+            max: artifacts::layout::SEGMENT_BYTES_MAX,
+        })
+    );
     assert!(layout.mutation_report("..").is_err());
+    let max_crash_target = "t".repeat(artifacts::layout::SEGMENT_BYTES_MAX - 79);
+    assert!(
+        layout
+            .crash_artifact_for_bytes(
+                "run-1",
+                &max_crash_target,
+                "a1b2c3d",
+                artifacts::libfuzzer::CrashKind::Panic,
+                b"x"
+            )
+            .is_ok()
+    );
+    let over_crash_target = "t".repeat(artifacts::layout::SEGMENT_BYTES_MAX - 78);
+    assert_eq!(
+        layout.crash_artifact_for_bytes(
+            "run-1",
+            &over_crash_target,
+            "a1b2c3d",
+            artifacts::libfuzzer::CrashKind::Panic,
+            b"x"
+        ),
+        Err(artifacts::layout::PathError::TooLong {
+            len: artifacts::layout::SEGMENT_BYTES_MAX + 1,
+            max: artifacts::layout::SEGMENT_BYTES_MAX,
+        })
+    );
     assert!(
         layout
             .crash_artifact_for_bytes(
@@ -146,6 +243,12 @@ fn relative_path_and_layout_reject_traversal_and_unsafe_inputs() {
     );
 
     let dir = layout.project_dir();
+    assert_eq!(AsRef::<str>::as_ref(&dir), "projects/elo");
+    assert_eq!(format!("{dir}"), "projects/elo");
+    assert_eq!(
+        artifacts::layout::RelativePath::parse("projects/elo").unwrap().into_string(),
+        "projects/elo"
+    );
     let child = layout.run_log("run-1").unwrap();
     let sibling = artifacts::layout::Layout::for_project("elo2").unwrap().run_log("run-1").unwrap();
     assert!(child.starts_with_dir(&dir));
@@ -350,6 +453,23 @@ fn libfuzzer_parses_elo_session_crash_names_and_rejects_malformed() {
         );
     }
 
+    let exact_len_target = "a".repeat(artifacts::layout::SEGMENT_BYTES_MAX - 79);
+    let exact_len_name = format!("{exact_len_target}-a1b2c3d-panic-{}", "0".repeat(64));
+    assert_eq!(exact_len_name.len(), artifacts::layout::SEGMENT_BYTES_MAX);
+    assert_eq!(
+        artifacts::libfuzzer::parse_crash_name(&exact_len_name).unwrap().format_file_name(),
+        exact_len_name
+    );
+
+    let overlong_unstructured = "x".repeat(artifacts::layout::SEGMENT_BYTES_MAX + 1);
+    assert_eq!(
+        artifacts::libfuzzer::parse_crash_name(&overlong_unstructured),
+        Err(artifacts::libfuzzer::CrashNameError::TooLong {
+            len: artifacts::layout::SEGMENT_BYTES_MAX + 1,
+            max: artifacts::layout::SEGMENT_BYTES_MAX,
+        })
+    );
+
     let overlong_target = "a".repeat(200);
     let overlong = format!("{overlong_target}-a1b2c3d-panic-{}", "0".repeat(64));
     assert!(matches!(
@@ -357,17 +477,49 @@ fn libfuzzer_parses_elo_session_crash_names_and_rejects_malformed() {
         Err(artifacts::libfuzzer::CrashNameError::TooLong { .. })
     ));
 
-    for bad in [
-        "",
-        "no-dashes",
-        "-flag-a1b2c3d-crash-da39a3ee5e6b4b0d3255bfef95601890afd80709",
-        "../target-a1b2c3d-crash-da39a3ee5e6b4b0d3255bfef95601890afd80709",
-        "target-short-crash-da39a3ee5e6b4b0d3255bfef95601890afd80709",
-        "target-a1b2c3d-unknown-da39a3ee5e6b4b0d3255bfef95601890afd80709",
-        "target-a1b2c3d-crash-nothex!!",
-        "target--a1b2c3d-crash-da39a3ee5e6b4b0d3255bfef95601890afd80709",
+    for (bad, expected) in [
+        ("", artifacts::libfuzzer::CrashNameError::InvalidFormat),
+        ("nodashes", artifacts::libfuzzer::CrashNameError::InvalidFormat),
+        ("no-dashes", artifacts::libfuzzer::CrashNameError::InvalidHash),
+        (
+            "-flag-a1b2c3d-crash-da39a3ee5e6b4b0d3255bfef95601890afd80709",
+            artifacts::libfuzzer::CrashNameError::InvalidTarget,
+        ),
+        (
+            "../target-a1b2c3d-crash-da39a3ee5e6b4b0d3255bfef95601890afd80709",
+            artifacts::libfuzzer::CrashNameError::InvalidFormat,
+        ),
+        (
+            "a\\b-a1b2c3d-crash-da39a3ee5e6b4b0d3255bfef95601890afd80709",
+            artifacts::libfuzzer::CrashNameError::InvalidFormat,
+        ),
+        (
+            "a\nb-a1b2c3d-crash-da39a3ee5e6b4b0d3255bfef95601890afd80709",
+            artifacts::libfuzzer::CrashNameError::InvalidFormat,
+        ),
+        (
+            "a\x7fb-a1b2c3d-crash-da39a3ee5e6b4b0d3255bfef95601890afd80709",
+            artifacts::libfuzzer::CrashNameError::InvalidFormat,
+        ),
+        (
+            "a b-a1b2c3d-crash-da39a3ee5e6b4b0d3255bfef95601890afd80709",
+            artifacts::libfuzzer::CrashNameError::InvalidTarget,
+        ),
+        (
+            "target-short-crash-da39a3ee5e6b4b0d3255bfef95601890afd80709",
+            artifacts::libfuzzer::CrashNameError::InvalidCommit,
+        ),
+        (
+            "target-a1b2c3d-unknown-da39a3ee5e6b4b0d3255bfef95601890afd80709",
+            artifacts::libfuzzer::CrashNameError::UnknownKind("unknown".to_owned()),
+        ),
+        ("target-a1b2c3d-crash-nothex!!", artifacts::libfuzzer::CrashNameError::InvalidHash),
+        (
+            "target--a1b2c3d-crash-da39a3ee5e6b4b0d3255bfef95601890afd80709",
+            artifacts::libfuzzer::CrashNameError::InvalidTarget,
+        ),
     ] {
-        assert!(artifacts::libfuzzer::parse_crash_name(bad).is_err(), "{bad:?}");
+        assert_eq!(artifacts::libfuzzer::parse_crash_name(bad), Err(expected), "{bad:?}");
     }
 }
 
@@ -948,6 +1100,25 @@ Test unit written to ./crash-cccccccccccccccccccccccccccccccccccccccc
         Some("==1== ERROR: AddressSanitizer: heap-use-after-free on address 0x1234")
     );
 
+    let preserved = "\
+==1== ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1234
+==1== ERROR: libFuzzer: deadly signal
+";
+    let preserved_report = artifacts::libfuzzer::parse_log(preserved);
+    assert_eq!(preserved_report.crash_kind, Some(artifacts::libfuzzer::CrashKind::Asan));
+    assert_eq!(
+        preserved_report.error_summary.as_deref(),
+        Some("==1== ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1234")
+    );
+
+    let exited = "==1== ERROR: libFuzzer: fuzz target exited\n";
+    let exited_report = artifacts::libfuzzer::parse_log(exited);
+    assert_eq!(exited_report.crash_kind, Some(artifacts::libfuzzer::CrashKind::Crash));
+    assert_eq!(
+        exited_report.error_summary.as_deref(),
+        Some("==1== ERROR: libFuzzer: fuzz target exited")
+    );
+
     assert!(
         artifacts::libfuzzer::parse_stat_line(
             "#+1 DONE cov: 1 ft: 1 corp: 1/1b exec/s: 1 rss: 1Mb"
@@ -965,9 +1136,18 @@ Test unit written to ./crash-cccccccccccccccccccccccccccccccccccccccc
     )
     .unwrap();
     assert_eq!(sub_mb.rss_mb, 2);
+    let byte_rss = artifacts::libfuzzer::parse_stat_line(
+        "#1 DONE cov: 1 ft: 1 corp: 1/10b exec/s: 1 rss: 3145728b",
+    )
+    .unwrap();
+    assert_eq!(byte_rss.rss_mb, 3);
 
-    let extra_tokens = "x ".repeat(artifacts::libfuzzer::STAT_LINE_TOKENS_MAX + 5);
-    let long_stat = format!("#1 DONE {extra_tokens} cov: 1 ft: 1 corp: 1/1b exec/s: 1 rss: 1Mb");
+    let exact_tokens = "x ".repeat(artifacts::libfuzzer::STAT_LINE_TOKENS_MAX - 10);
+    let max_stat = format!("#1 DONE {exact_tokens}cov: 1 ft: 1 corp: 1/1b exec/s: 1 rss: 1Mb");
+    assert!(artifacts::libfuzzer::parse_stat_line(&max_stat).is_some());
+
+    let extra_tokens = "x ".repeat(artifacts::libfuzzer::STAT_LINE_TOKENS_MAX - 9);
+    let long_stat = format!("#1 DONE {extra_tokens}cov: 1 ft: 1 corp: 1/1b exec/s: 1 rss: 1Mb");
     assert!(artifacts::libfuzzer::parse_stat_line(&long_stat).is_none());
 }
 
@@ -988,10 +1168,15 @@ fn mutants_rejects_traversal_paths_inverted_spans_and_separates_packages() {
             "summary": "MissedMutant"
         }]
     }"#;
+    let json_err = artifacts::mutants::parse_outcomes_json("{not json").unwrap_err();
+    assert!(std::error::Error::source(&json_err).is_some());
+
+    let traversal_file_err = artifacts::mutants::parse_outcomes_json(traversal_file).unwrap_err();
     assert!(matches!(
-        artifacts::mutants::parse_outcomes_json(traversal_file),
-        Err(artifacts::mutants::MutantsParseError::InvalidFilePath(_))
+        traversal_file_err,
+        artifacts::mutants::MutantsParseError::InvalidFilePath(_)
     ));
+    assert!(std::error::Error::source(&traversal_file_err).is_some());
 
     let traversal_diff = r#"{
         "outcomes": [{
@@ -1009,10 +1194,12 @@ fn mutants_rejects_traversal_paths_inverted_spans_and_separates_packages() {
             "diff_path": "../../etc/shadow"
         }]
     }"#;
+    let traversal_diff_err = artifacts::mutants::parse_outcomes_json(traversal_diff).unwrap_err();
     assert!(matches!(
-        artifacts::mutants::parse_outcomes_json(traversal_diff),
-        Err(artifacts::mutants::MutantsParseError::InvalidDiffPath(_))
+        traversal_diff_err,
+        artifacts::mutants::MutantsParseError::InvalidDiffPath(_)
     ));
+    assert!(std::error::Error::source(&traversal_diff_err).is_some());
 
     let inverted_span = r#"{
         "outcomes": [{
@@ -1029,10 +1216,9 @@ fn mutants_rejects_traversal_paths_inverted_spans_and_separates_packages() {
             "summary": "MissedMutant"
         }]
     }"#;
-    assert!(matches!(
-        artifacts::mutants::parse_outcomes_json(inverted_span),
-        Err(artifacts::mutants::MutantsParseError::InvalidSpan { .. })
-    ));
+    let inverted_span_err = artifacts::mutants::parse_outcomes_json(inverted_span).unwrap_err();
+    assert!(matches!(inverted_span_err, artifacts::mutants::MutantsParseError::InvalidSpan { .. }));
+    assert!(std::error::Error::source(&inverted_span_err).is_none());
 
     assert!(
         serde_json::from_str::<artifacts::mutants::Span>(
@@ -1119,6 +1305,31 @@ fn mutants_rejects_traversal_paths_inverted_spans_and_separates_packages() {
     assert_eq!(diff.newly_caught.len(), 1);
     assert_eq!(diff.newly_caught[0].package.as_deref(), Some("crate_b"));
     assert_eq!(diff.newly_missed, Vec::new());
+
+    let entry = r#"{"scenario":"Baseline","summary":"Success"}"#;
+    let mut at_max =
+        String::with_capacity(16 + artifacts::mutants::OUTCOMES_MAX * (entry.len() + 1));
+    at_max.push_str(r#"{"outcomes":["#);
+    for idx in 0..artifacts::mutants::OUTCOMES_MAX {
+        if idx > 0 {
+            at_max.push(',');
+        }
+        at_max.push_str(entry);
+    }
+    let mut over_max = at_max.clone();
+    at_max.push_str("]}");
+    assert_eq!(artifacts::mutants::parse_outcomes_json(&at_max).unwrap().total(), 0);
+
+    over_max.push(',');
+    over_max.push_str(entry);
+    over_max.push_str("]}");
+    assert!(matches!(
+        artifacts::mutants::parse_outcomes_json(&over_max),
+        Err(artifacts::mutants::MutantsParseError::TooManyOutcomes {
+            count,
+            max: artifacts::mutants::OUTCOMES_MAX,
+        }) if count == artifacts::mutants::OUTCOMES_MAX + 1
+    ));
 }
 
 #[test]
@@ -1240,4 +1451,91 @@ fn retention_panics_on_empty_group_key() {
         now,
         artifacts::retention::RetentionPolicy::default(),
     ));
+}
+
+#[test]
+fn retention_budget_prunes_logs_then_unprotected_reports_and_stops_at_budget() {
+    let layout = artifacts::layout::Layout::for_project("elo").unwrap();
+    let now = timestamp(2026, time::Month::December, 12, 12).unwrap();
+
+    let log_old = artifacts::retention::ArtifactRecord {
+        path: layout.run_log("run-log-1").unwrap(),
+        kind: artifacts::retention::ArtifactKind::Log,
+        created_at: now - time::Duration::days(5),
+        size_bytes: 400,
+    };
+    let log_new = artifacts::retention::ArtifactRecord {
+        path: layout.run_log("run-log-2").unwrap(),
+        kind: artifacts::retention::ArtifactKind::Log,
+        created_at: now - time::Duration::days(4),
+        size_bytes: 400,
+    };
+    let rep_oldest = artifacts::retention::ArtifactRecord {
+        path: layout.mutation_report("run-rep-1").unwrap(),
+        kind: artifacts::retention::ArtifactKind::MutationReport {
+            group_key: "elo/lib".to_owned(),
+        },
+        created_at: now - time::Duration::days(3),
+        size_bytes: 400,
+    };
+    let rep_middle = artifacts::retention::ArtifactRecord {
+        path: layout.mutation_report("run-rep-2").unwrap(),
+        kind: artifacts::retention::ArtifactKind::MutationReport {
+            group_key: "elo/lib".to_owned(),
+        },
+        created_at: now - time::Duration::days(2),
+        size_bytes: 400,
+    };
+    let rep_protected = artifacts::retention::ArtifactRecord {
+        path: layout.mutation_report("run-rep-3").unwrap(),
+        kind: artifacts::retention::ArtifactKind::MutationReport {
+            group_key: "elo/lib".to_owned(),
+        },
+        created_at: now - time::Duration::days(1),
+        size_bytes: 400,
+    };
+
+    let records = vec![
+        log_old.clone(),
+        log_new.clone(),
+        rep_oldest.clone(),
+        rep_middle.clone(),
+        rep_protected.clone(),
+    ];
+
+    let exact_policy = artifacts::retention::RetentionPolicy {
+        report_min_keep_per_group: 1,
+        max_total_bytes: Some(2_000),
+        ..artifacts::retention::RetentionPolicy::default()
+    };
+    let exact_plan = artifacts::retention::plan_pruning(&records, now, exact_policy);
+    assert_eq!(exact_plan.prune, Vec::new());
+    assert_eq!(exact_plan.kept_bytes, 2_000);
+
+    let partial_policy = artifacts::retention::RetentionPolicy {
+        report_min_keep_per_group: 1,
+        max_total_bytes: Some(800),
+        ..artifacts::retention::RetentionPolicy::default()
+    };
+    let partial_plan = artifacts::retention::plan_pruning(&records, now, partial_policy);
+    assert_eq!(partial_plan.paths(), vec![&log_old.path, &log_new.path, &rep_oldest.path]);
+    assert_eq!(partial_plan.reclaimed_bytes, 1_200);
+    assert_eq!(partial_plan.kept_bytes, 800);
+    assert!(
+        partial_plan.prune.iter().all(|candidate| candidate.reason
+            == artifacts::retention::PruneReason::StorageBudgetExceeded)
+    );
+
+    let zero_policy = artifacts::retention::RetentionPolicy {
+        report_min_keep_per_group: 1,
+        max_total_bytes: Some(0),
+        ..artifacts::retention::RetentionPolicy::default()
+    };
+    let zero_plan = artifacts::retention::plan_pruning(&records, now, zero_policy);
+    assert_eq!(
+        zero_plan.paths(),
+        vec![&log_old.path, &log_new.path, &rep_oldest.path, &rep_middle.path]
+    );
+    assert_eq!(zero_plan.reclaimed_bytes, 1_600);
+    assert_eq!(zero_plan.kept_bytes, 400);
 }

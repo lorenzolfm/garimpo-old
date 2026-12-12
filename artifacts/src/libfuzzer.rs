@@ -296,6 +296,15 @@ enum ErrorLineRole {
     Detail,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatKey {
+    Cov,
+    Ft,
+    Corp,
+    ExecsPerSec,
+    Rss,
+}
+
 #[must_use]
 pub fn parse_stat_line(line: &str) -> Option<LibFuzzerStats> {
     parse_stat_line_with_event(line).map(|(stats, _)| stats)
@@ -314,35 +323,46 @@ fn parse_stat_line_with_event(line: &str) -> Option<(LibFuzzerStats, bool)> {
     let mut execs_per_sec = None;
     let mut rss_mb = None;
     let mut seen_tokens: usize = 0;
+    let mut pending_key: Option<StatKey> = None;
 
-    while let Some(token) = tokens.next() {
+    for token in tokens {
         seen_tokens += 1;
         if seen_tokens > STAT_LINE_TOKENS_MAX {
             return None;
         }
-        match token {
+        if let Some(key) = pending_key.take() {
+            match key {
+                StatKey::Cov => coverage_edges = parse_ascii_u64(token),
+                StatKey::Ft => features = parse_ascii_u64(token),
+                StatKey::Corp => corpus = parse_corpus_pair(token),
+                StatKey::ExecsPerSec => execs_per_sec = parse_ascii_u64(token),
+                StatKey::Rss => rss_mb = parse_rss_mb(token),
+            }
+            continue;
+        }
+        pending_key = match token {
             "cov:" => {
-                seen_tokens += 1;
-                coverage_edges = tokens.next().and_then(parse_ascii_u64);
+                coverage_edges = None;
+                Some(StatKey::Cov)
             },
             "ft:" => {
-                seen_tokens += 1;
-                features = tokens.next().and_then(parse_ascii_u64);
+                features = None;
+                Some(StatKey::Ft)
             },
             "corp:" => {
-                seen_tokens += 1;
-                corpus = tokens.next().and_then(parse_corpus_pair);
+                corpus = None;
+                Some(StatKey::Corp)
             },
             "exec/s:" => {
-                seen_tokens += 1;
-                execs_per_sec = tokens.next().and_then(parse_ascii_u64);
+                execs_per_sec = None;
+                Some(StatKey::ExecsPerSec)
             },
             "rss:" => {
-                seen_tokens += 1;
-                rss_mb = tokens.next().and_then(parse_rss_mb);
+                rss_mb = None;
+                Some(StatKey::Rss)
             },
-            _ => {},
-        }
+            _ => None,
+        };
     }
 
     let (corpus_count, corpus_bytes) = corpus?;
