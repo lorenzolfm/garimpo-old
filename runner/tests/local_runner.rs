@@ -1,0 +1,192 @@
+use runner::Runner as _;
+
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> std::io::Result<Self> {
+        let dir = std::env::temp_dir()
+            .join(format!("garimpo-{prefix}-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self.0.as_path()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let removed = std::fs::remove_dir_all(&self.0);
+        drop(removed);
+    }
+}
+
+fn sh_spec(script: &str, deadline_seconds: u32) -> runner::RunSpec {
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("CUSTOM_VAR".to_owned(), "custom-value".to_owned());
+    runner::RunSpec {
+        run_id: uuid::Uuid::new_v4(),
+        project_slug: "elo".to_owned(),
+        target_name: "local_target".to_owned(),
+        kind: runner::RunKind::Mutation,
+        image: String::new(),
+        command: vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()],
+        args: Vec::new(),
+        env,
+        commit_ref: "abc1234".to_owned(),
+        cpu_millicores: 1_000,
+        memory_mib: 512,
+        deadline_seconds,
+        data_mount_path: "/data".to_owned(),
+    }
+}
+
+async fn wait_until_terminal(
+    local: &runner::LocalRunner,
+    handle: &runner::JobHandle,
+    timeout: std::time::Duration,
+) -> Result<runner::JobState, Box<dyn std::error::Error + Send + Sync>> {
+    let started = tokio::time::Instant::now();
+    loop {
+        let state = local.poll(handle).await?;
+        if state.is_terminal() {
+            return Ok(state);
+        }
+        if started.elapsed() >= timeout {
+            return Err(format!("job {handle} did not finish within {timeout:?}").into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn local_runner_succeeds_captures_logs_and_isolates_directories_and_env() {
+    let temp = TempDir::new("local-ok").unwrap();
+    let local = runner::LocalRunner::new(runner::LocalRunnerConfig::new(temp.path().to_path_buf()))
+        .unwrap();
+
+    let script = concat!(
+        "printf 'out:%s:%s:%s:%s\\n' ",
+        "\"$GARIMPO_PROJECT\" \"$GARIMPO_TARGET\" \"$GARIMPO_KIND\" \"$CUSTOM_VAR\"; ",
+        "printf 'err:%s\\n' \"$GARIMPO_COMMIT_REF\" >&2; ",
+        "printf 'secret_leaked=%s\\n' \"${CARGO_PKG_NAME:-none}\"; ",
+        "printf 'artifact' > \"$GARIMPO_DATA_DIR/result.txt\"; ",
+        "printf 'scratch' > \"$TMPDIR/temp.txt\"",
+    );
+    let spec = sh_spec(script, 10);
+    let handle = local.submit(&spec).await.unwrap();
+
+    let state =
+        wait_until_terminal(&local, &handle, std::time::Duration::from_secs(5)).await.unwrap();
+    assert_eq!(state, runner::JobState::Succeeded);
+
+    let first = local.read_logs(&handle, 0, 12).await.unwrap();
+    assert_eq!(first.bytes.len(), 12);
+    assert_eq!(first.next_offset, 12);
+    assert!(!first.complete);
+
+    let rest = local.read_logs(&handle, first.next_offset, 4_096).await.unwrap();
+    assert!(rest.complete);
+
+    let mut combined = first.bytes;
+    combined.extend_from_slice(&rest.bytes);
+    let log_text = String::from_utf8(combined).unwrap();
+    assert!(log_text.contains("out:elo:local_target:mutation:custom-value"), "{log_text}");
+    assert!(log_text.contains("err:abc1234"), "{log_text}");
+    assert!(log_text.contains("secret_leaked=none"), "{log_text}");
+
+    let job_dir = local.job_dir(&handle).await.unwrap();
+    let artifact = std::fs::read_to_string(job_dir.join("data/result.txt")).unwrap();
+    assert_eq!(artifact, "artifact");
+    let scratch = std::fs::read_to_string(job_dir.join("tmp/temp.txt")).unwrap();
+    assert_eq!(scratch, "scratch");
+}
+
+#[tokio::test]
+async fn local_runner_reports_nonzero_exit_code_and_stderr() {
+    let temp = TempDir::new("local-fail").unwrap();
+    let local = runner::LocalRunner::new(runner::LocalRunnerConfig::new(temp.path().to_path_buf()))
+        .unwrap();
+
+    let spec = sh_spec("printf 'boom\\n' >&2; exit 42", 10);
+    let handle = local.submit(&spec).await.unwrap();
+
+    let state =
+        wait_until_terminal(&local, &handle, std::time::Duration::from_secs(5)).await.unwrap();
+    assert!(
+        matches!(
+            state,
+            runner::JobState::Failed { exit_code: Some(42), ref reason }
+                if reason.contains("42")
+        ),
+        "{state:?}",
+    );
+
+    let logs = local.read_logs(&handle, 0, 4_096).await.unwrap();
+    assert!(logs.complete);
+    assert_eq!(logs.text_lossy(), "boom\n");
+}
+
+#[tokio::test]
+async fn local_runner_enforces_deadline_timeout() {
+    let temp = TempDir::new("local-timeout").unwrap();
+    let local = runner::LocalRunner::new(runner::LocalRunnerConfig::new(temp.path().to_path_buf()))
+        .unwrap();
+
+    let spec = sh_spec("printf 'starting\\n'; sleep 30", 1);
+    let handle = local.submit(&spec).await.unwrap();
+
+    let started = tokio::time::Instant::now();
+    let state =
+        wait_until_terminal(&local, &handle, std::time::Duration::from_secs(5)).await.unwrap();
+    assert_eq!(state, runner::JobState::TimedOut);
+    assert!(started.elapsed() >= std::time::Duration::from_millis(900));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+    let logs = local.read_logs(&handle, 0, 4_096).await.unwrap();
+    assert!(logs.complete);
+    assert!(logs.text_lossy().contains("starting"), "{}", logs.text_lossy());
+}
+
+#[tokio::test]
+async fn local_runner_cancels_running_job_and_is_idempotent() {
+    let temp = TempDir::new("local-cancel").unwrap();
+    let local = runner::LocalRunner::new(runner::LocalRunnerConfig::new(temp.path().to_path_buf()))
+        .unwrap();
+
+    let spec = sh_spec("printf 'running\\n'; sleep 30", 60);
+    let handle = local.submit(&spec).await.unwrap();
+    assert_eq!(local.poll(&handle).await.unwrap(), runner::JobState::Running);
+
+    local.cancel(&handle).await.unwrap();
+    assert_eq!(local.poll(&handle).await.unwrap(), runner::JobState::Cancelled);
+
+    local.cancel(&handle).await.unwrap();
+    assert_eq!(local.poll(&handle).await.unwrap(), runner::JobState::Cancelled);
+}
+
+#[tokio::test]
+async fn local_runner_enforces_concurrency_cap_and_releases_slots() {
+    let temp = TempDir::new("local-cap").unwrap();
+    let mut config = runner::LocalRunnerConfig::new(temp.path().to_path_buf());
+    config.budget.max_concurrent_jobs = 1;
+    let local = runner::LocalRunner::new(config).unwrap();
+
+    let first_spec = sh_spec("sleep 30", 60);
+    let first_handle = local.submit(&first_spec).await.unwrap();
+
+    let second_spec = sh_spec("printf 'ok\\n'", 10);
+    let rejected = local.submit(&second_spec).await.unwrap_err();
+    assert!(
+        matches!(rejected, runner::RunnerError::CapacityExceeded { active: 1, max: 1 }),
+        "{rejected:?}",
+    );
+
+    local.cancel(&first_handle).await.unwrap();
+    let second_handle = local.submit(&second_spec).await.unwrap();
+    let state = wait_until_terminal(&local, &second_handle, std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(state, runner::JobState::Succeeded);
+}
