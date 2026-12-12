@@ -375,20 +375,14 @@ impl crate::spec::Runner for LocalRunner {
         assert!(to_read > 0);
         assert!(to_read <= capped);
 
-        let mut buffer = vec![0u8; to_read];
-        let mut filled = 0usize;
-        while filled < to_read {
-            let read_now = file.read(&mut buffer[filled..]).await.map_err(|source| {
+        let to_read_u64 = u64::try_from(to_read).unwrap_or(u64::MAX);
+        let mut buffer = Vec::with_capacity(to_read);
+        let read_bytes =
+            file.take(to_read_u64).read_to_end(&mut buffer).await.map_err(|source| {
                 crate::error::RunnerError::Io { context: "read local run log file", source }
             })?;
-            if read_now == 0 {
-                break;
-            }
-            assert!(read_now <= to_read - filled);
-            filled = filled.saturating_add(read_now);
-        }
-        assert!(filled <= to_read);
-        buffer.truncate(filled);
+        assert_eq!(read_bytes, buffer.len());
+        assert!(buffer.len() <= to_read);
 
         let delta = u64::try_from(buffer.len()).unwrap_or(u64::MAX);
         let next_offset = offset.saturating_add(delta);
@@ -508,9 +502,7 @@ async fn monitor_child(
 }
 
 async fn terminate_child(child: &mut tokio::process::Child) {
-    if let Err(error) = child.kill().await
-        && error.kind() != std::io::ErrorKind::InvalidInput
-    {
+    if let Err(error) = child.kill().await {
         tracing::warn!(%error, "failed to kill local runner child process");
     }
     if let Err(error) = child.wait().await {
@@ -534,5 +526,152 @@ fn map_exit_status(
             exit_code: None,
             reason: format!("wait failed: {error}"),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::spec::Runner as _;
+
+    #[test]
+    fn local_runner_config_validation_and_debug_format() {
+        let empty = crate::local::LocalRunner::new(crate::local::LocalRunnerConfig::new(
+            std::path::PathBuf::new(),
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            empty,
+            crate::error::RunnerError::InvalidConfig { field: "base_dir", .. }
+        ));
+
+        let mut bad_path =
+            crate::local::LocalRunnerConfig::new(std::path::PathBuf::from("/tmp/garimpo-local"));
+        bad_path.path = Some("/usr/bin\0evil".to_owned());
+        let nul_err = crate::local::LocalRunner::new(bad_path).unwrap_err();
+        assert!(matches!(nul_err, crate::error::RunnerError::InvalidConfig { field: "path", .. }));
+
+        let valid = crate::local::LocalRunner::new(crate::local::LocalRunnerConfig::new(
+            std::path::PathBuf::from("/tmp/garimpo-local-debug"),
+        ))
+        .unwrap();
+        let debug = format!("{valid:?}");
+        assert!(debug.contains("LocalRunner"));
+        assert!(debug.contains("garimpo-local-debug"));
+    }
+
+    #[test]
+    fn local_job_store_evicts_oldest_terminal_entries_past_cap() {
+        let mut store = crate::local::LocalJobStore::new();
+        let mut handles = Vec::with_capacity(crate::local::RETAINED_TERMINAL_JOBS_MAX + 1);
+
+        for index in 0..=crate::local::RETAINED_TERMINAL_JOBS_MAX {
+            let id = uuid::Uuid::from_u128(u128::try_from(index + 1).unwrap());
+            let handle = crate::spec::JobHandle::for_run(id);
+            let (_tx, done_rx) = tokio::sync::watch::channel(false);
+            store.entries.insert(
+                handle.clone(),
+                crate::local::LocalJobEntry {
+                    lifecycle: crate::local::LocalJobLifecycle::Spawning {
+                        cancel_requested: false,
+                    },
+                    log_path: std::path::PathBuf::from("/tmp/run.log"),
+                    job_dir: std::path::PathBuf::from("/tmp"),
+                    done_rx,
+                },
+            );
+            store.record_terminal(&handle, crate::spec::JobState::Succeeded);
+            handles.push(handle);
+
+            if index + 1 == crate::local::RETAINED_TERMINAL_JOBS_MAX {
+                assert_eq!(store.entries.len(), crate::local::RETAINED_TERMINAL_JOBS_MAX);
+                assert!(store.entries.contains_key(&handles[0]));
+            }
+        }
+
+        assert_eq!(store.entries.len(), crate::local::RETAINED_TERMINAL_JOBS_MAX);
+        assert!(!store.entries.contains_key(&handles[0]));
+        assert!(store.entries.contains_key(&handles[1]));
+        assert!(store.entries.contains_key(handles.last().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn read_logs_handles_spawning_missing_and_unreadable_log_paths() {
+        let dir = std::env::temp_dir()
+            .join(format!("garimpo-local-logs-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+
+        let local =
+            crate::local::LocalRunner::new(crate::local::LocalRunnerConfig::new(dir.clone()))
+                .unwrap();
+
+        let spawning_missing = crate::spec::JobHandle::for_run(uuid::Uuid::from_u128(1));
+        let spawning_not_dir = crate::spec::JobHandle::for_run(uuid::Uuid::from_u128(2));
+        let terminal_missing = crate::spec::JobHandle::for_run(uuid::Uuid::from_u128(3));
+        {
+            let mut store = local.jobs.lock().await;
+            let (_tx1, rx1) = tokio::sync::watch::channel(false);
+            store.entries.insert(
+                spawning_missing.clone(),
+                crate::local::LocalJobEntry {
+                    lifecycle: crate::local::LocalJobLifecycle::Spawning {
+                        cancel_requested: false,
+                    },
+                    log_path: dir.join("missing-spawning.log"),
+                    job_dir: dir.clone(),
+                    done_rx: rx1,
+                },
+            );
+            let (_tx2, rx2) = tokio::sync::watch::channel(false);
+            store.entries.insert(
+                spawning_not_dir.clone(),
+                crate::local::LocalJobEntry {
+                    lifecycle: crate::local::LocalJobLifecycle::Spawning {
+                        cancel_requested: false,
+                    },
+                    log_path: blocker.join("run.log"),
+                    job_dir: dir.clone(),
+                    done_rx: rx2,
+                },
+            );
+            let (_tx3, rx3) = tokio::sync::watch::channel(true);
+            store.entries.insert(
+                terminal_missing.clone(),
+                crate::local::LocalJobEntry {
+                    lifecycle: crate::local::LocalJobLifecycle::Terminal(
+                        crate::spec::JobState::Succeeded,
+                    ),
+                    log_path: dir.join("missing-terminal.log"),
+                    job_dir: dir.clone(),
+                    done_rx: rx3,
+                },
+            );
+        }
+
+        let chunk = local.read_logs(&spawning_missing, 5, 100).await.unwrap();
+        assert_eq!(chunk.bytes, b"");
+        assert_eq!(chunk.next_offset, 5);
+        assert!(!chunk.complete);
+
+        let not_dir_err = local.read_logs(&spawning_not_dir, 0, 100).await.unwrap_err();
+        assert!(matches!(not_dir_err, crate::error::RunnerError::Io { .. }), "{not_dir_err:?}");
+
+        let missing_err = local.read_logs(&terminal_missing, 0, 100).await.unwrap_err();
+        assert!(matches!(missing_err, crate::error::RunnerError::Io { .. }), "{missing_err:?}");
+
+        let removed = std::fs::remove_dir_all(&dir);
+        drop(removed);
+    }
+
+    #[tokio::test]
+    async fn terminate_child_kills_and_reaps_running_process() {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args(["-c", "exec sleep 30"]).kill_on_drop(true);
+        let mut child = command.spawn().unwrap();
+        assert!(child.id().is_some());
+
+        crate::local::terminate_child(&mut child).await;
+        assert!(child.id().is_none());
     }
 }

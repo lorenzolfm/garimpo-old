@@ -93,6 +93,7 @@ async fn spawn_mock_k8s(
             let reason = match reply.status {
                 200 => "OK",
                 201 => "Created",
+                400 => "Bad Request",
                 403 => "Forbidden",
                 404 => "Not Found",
                 _ => "Error",
@@ -420,6 +421,8 @@ fn k8s_client_loads_service_account_dir_with_ca_token_and_namespace() {
     let debug = format!("{client:?}");
     assert!(!debug.contains("eyJhbGciOiJSUzI1NiJ9"));
     assert!(debug.contains("REDACTED"));
+    assert!(debug.contains("10.96.0.1:443"));
+    assert!(debug.contains("tls: true"));
     assert!(client.with_request_timeout(std::time::Duration::ZERO).is_err());
 
     std::fs::write(dir.join("namespace"), "   \n").unwrap();
@@ -431,6 +434,152 @@ fn k8s_client_loads_service_account_dir_with_ca_token_and_namespace() {
     );
     assert!(empty_ns.is_err());
 
+    std::fs::remove_file(dir.join("namespace")).unwrap();
+    let fallback_config = runner::K8sRunnerConfig {
+        namespace: "configured-ns".to_owned(),
+        ..runner::K8sRunnerConfig::default()
+    };
+    let without_ns =
+        runner::K8sClient::from_service_account_dir("10.96.0.1", 443, &dir, fallback_config)
+            .unwrap();
+    assert_eq!(without_ns.config().namespace, "configured-ns");
+
+    std::fs::create_dir(dir.join("namespace")).unwrap();
+    let dir_ns = runner::K8sClient::from_service_account_dir(
+        "10.96.0.1",
+        443,
+        &dir,
+        runner::K8sRunnerConfig::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(dir_ns, runner::RunnerError::Io { .. }), "{dir_ns:?}");
+
     let removed = std::fs::remove_dir_all(&dir);
     drop(removed);
+}
+
+#[tokio::test]
+async fn k8s_client_poll_and_logs_handle_status_variants_and_streaming() {
+    let spec = sample_k8s_spec();
+    let handle = runner::JobHandle::for_run(spec.run_id);
+    let pod_name = format!("{}-pod", handle.as_str());
+
+    let replies = vec![
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({
+                "status": {
+                    "conditions": [{ "type": "Complete", "status": "True" }]
+                }
+            })
+            .to_string(),
+        },
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({ "status": { "succeeded": 1 } }).to_string(),
+        },
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({ "status": { "failed": 1 } }).to_string(),
+        },
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({ "items": [] }).to_string(),
+        },
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({ "status": { "active": 0 } }).to_string(),
+        },
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({
+                "items": [{ "metadata": { "name": pod_name }, "status": { "phase": "Running" } }]
+            })
+            .to_string(),
+        },
+        MockReply {
+            status: 400,
+            content_type: "application/json",
+            body: serde_json::json!({ "reason": "BadRequest", "message": "ContainerCreating" })
+                .to_string(),
+        },
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({
+                "items": [{ "metadata": { "name": pod_name }, "status": { "phase": "Running" } }]
+            })
+            .to_string(),
+        },
+        MockReply { status: 200, content_type: "text/plain", body: "partial\n".to_owned() },
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({
+                "items": [{ "metadata": { "name": pod_name }, "status": { "phase": "Succeeded" } }]
+            })
+            .to_string(),
+        },
+        MockReply {
+            status: 400,
+            content_type: "application/json",
+            body: serde_json::json!({ "reason": "BadRequest", "message": "log unavailable" })
+                .to_string(),
+        },
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({
+                "items": [{ "metadata": { "name": pod_name }, "status": { "phase": "Succeeded" } }]
+            })
+            .to_string(),
+        },
+        MockReply { status: 200, content_type: "text/plain", body: "abcdef".to_owned() },
+    ];
+
+    let (addr, server) = spawn_mock_k8s(replies).await.unwrap();
+    let client = runner::K8sClient::new_http(
+        &addr.ip().to_string(),
+        addr.port(),
+        "sa-jwt".to_owned(),
+        runner::K8sRunnerConfig::default(),
+    )
+    .unwrap();
+
+    assert_eq!(client.poll(&handle).await.unwrap(), runner::JobState::Succeeded);
+    assert_eq!(client.poll(&handle).await.unwrap(), runner::JobState::Succeeded);
+    assert_eq!(
+        client.poll(&handle).await.unwrap(),
+        runner::JobState::Failed { exit_code: None, reason: "JobFailed".to_owned() },
+    );
+    assert_eq!(client.poll(&handle).await.unwrap(), runner::JobState::Pending);
+
+    let pending_logs = client.read_logs(&handle, 0, 100).await.unwrap();
+    assert_eq!(pending_logs.bytes, b"");
+    assert!(!pending_logs.complete);
+
+    let running_logs = client.read_logs(&handle, 0, 100).await.unwrap();
+    assert_eq!(running_logs.text_lossy(), "partial\n");
+    assert_eq!(running_logs.next_offset, 8);
+    assert!(!running_logs.complete);
+
+    let terminal_bad_request = client.read_logs(&handle, 0, 100).await.unwrap_err();
+    assert!(
+        matches!(terminal_bad_request, runner::RunnerError::KubernetesApi { status: 400, .. }),
+        "{terminal_bad_request:?}",
+    );
+
+    let sliced_logs = client.read_logs(&handle, 0, 3).await.unwrap();
+    assert_eq!(sliced_logs.text_lossy(), "abc");
+    assert_eq!(sliced_logs.next_offset, 3);
+    assert!(!sliced_logs.complete);
+
+    let recorded = server.await.unwrap().unwrap();
+    assert_eq!(recorded.len(), 13);
 }

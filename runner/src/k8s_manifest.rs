@@ -471,6 +471,12 @@ mod tests {
         };
         assert!(bad_ns.validate().is_err());
 
+        let max_ttl = crate::k8s_manifest::K8sRunnerConfig {
+            ttl_seconds_after_finished: crate::k8s_manifest::TTL_SECONDS_AFTER_FINISHED_MAX,
+            ..crate::k8s_manifest::K8sRunnerConfig::default()
+        };
+        assert!(max_ttl.validate().is_ok());
+
         let bad_ttl = crate::k8s_manifest::K8sRunnerConfig {
             ttl_seconds_after_finished: crate::k8s_manifest::TTL_SECONDS_AFTER_FINISHED_MAX + 1,
             ..crate::k8s_manifest::K8sRunnerConfig::default()

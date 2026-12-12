@@ -513,6 +513,14 @@ mod tests {
         {
             assert!(crate::spec::validate_dns_subdomain(bad).is_err(), "{bad}");
         }
+        let max_subdomain =
+            format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(61));
+        assert_eq!(max_subdomain.len(), 253);
+        assert!(crate::spec::validate_dns_subdomain(&max_subdomain).is_ok());
+        let too_long =
+            format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(62));
+        assert_eq!(too_long.len(), 254);
+        assert!(crate::spec::validate_dns_subdomain(&too_long).is_err());
     }
 
     #[test]
@@ -520,6 +528,12 @@ mod tests {
         for good in ["/data", "/var/lib/garimpo", "/mnt/corpus-1"] {
             assert!(crate::spec::validate_data_mount_path(good).is_ok(), "{good}");
         }
+        let max_path = format!("/{}", "a".repeat(255));
+        assert_eq!(max_path.len(), 256);
+        assert!(crate::spec::validate_data_mount_path(&max_path).is_ok());
+        let too_long_path = format!("/{}", "a".repeat(256));
+        assert_eq!(too_long_path.len(), 257);
+        assert!(crate::spec::validate_data_mount_path(&too_long_path).is_err());
         for bad in [
             "",
             "relative",
@@ -535,6 +549,122 @@ mod tests {
         ] {
             assert!(crate::spec::validate_data_mount_path(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn display_formats_run_kind_and_job_handle() {
+        assert_eq!(format!("{}", crate::spec::RunKind::Fuzz), "fuzz");
+        assert_eq!(format!("{}", crate::spec::RunKind::Mutation), "mutation");
+        let handle = crate::spec::JobHandle::for_run(uuid::Uuid::from_u128(1));
+        assert_eq!(format!("{handle}"), handle.as_str());
+    }
+
+    #[test]
+    fn run_spec_validation_enforces_exact_resource_metadata_command_and_env_bounds() {
+        let budget = crate::spec::ResourceBudget::default();
+        let base = crate::spec::RunSpec {
+            run_id: uuid::Uuid::from_u128(1),
+            project_slug: "elo".to_owned(),
+            target_name: "cbor".to_owned(),
+            kind: crate::spec::RunKind::Fuzz,
+            image: "ghcr.io/lorenzolfm/elo:main".to_owned(),
+            command: vec!["/bin/true".to_owned()],
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            commit_ref: String::new(),
+            cpu_millicores: budget.max_cpu_millicores,
+            memory_mib: budget.max_memory_mib,
+            deadline_seconds: budget.max_deadline_seconds,
+            data_mount_path: "/data".to_owned(),
+        };
+        assert!(base.validate_for_k8s(&budget).is_ok());
+        assert!(base.validate_for_local(&budget).is_ok());
+
+        let mut over_cpu = base.clone();
+        over_cpu.cpu_millicores =
+            std::num::NonZeroU32::new(budget.max_cpu_millicores.get() + 1).unwrap();
+        assert!(over_cpu.validate_common(&budget).is_err());
+
+        let mut over_mem = base.clone();
+        over_mem.memory_mib = std::num::NonZeroU32::new(budget.max_memory_mib.get() + 1).unwrap();
+        assert!(over_mem.validate_common(&budget).is_err());
+
+        let mut over_deadline = base.clone();
+        over_deadline.deadline_seconds =
+            std::num::NonZeroU32::new(budget.max_deadline_seconds.get() + 1).unwrap();
+        assert!(over_deadline.validate_common(&budget).is_err());
+
+        let mut max_image = base.clone();
+        max_image.image = "a".repeat(512);
+        assert!(max_image.validate_for_k8s(&budget).is_ok());
+        max_image.image.push('a');
+        assert!(max_image.validate_for_k8s(&budget).is_err());
+
+        let mut empty_slug = base.clone();
+        empty_slug.project_slug = "   ".to_owned();
+        assert!(empty_slug.validate_common(&budget).is_err());
+
+        let mut max_meta = base.clone();
+        max_meta.project_slug = "a".repeat(256);
+        assert!(max_meta.validate_common(&budget).is_ok());
+        max_meta.project_slug.push('a');
+        assert!(max_meta.validate_common(&budget).is_err());
+
+        let mut ctrl_meta = base.clone();
+        ctrl_meta.target_name = "bad\nname".to_owned();
+        assert!(ctrl_meta.validate_common(&budget).is_err());
+
+        let mut max_cmd = base.clone();
+        max_cmd.command = vec!["arg".to_owned(); 256];
+        assert!(max_cmd.validate_common(&budget).is_ok());
+        max_cmd.command.push("extra".to_owned());
+        assert!(max_cmd.validate_common(&budget).is_err());
+
+        let mut nul_cmd = base.clone();
+        nul_cmd.command = vec!["bad\0cmd".to_owned()];
+        assert!(nul_cmd.validate_common(&budget).is_err());
+
+        let mut max_args = base.clone();
+        max_args.args = vec!["a".to_owned(); 1_024];
+        assert!(max_args.validate_common(&budget).is_ok());
+        max_args.args.push("extra".to_owned());
+        assert!(max_args.validate_common(&budget).is_err());
+
+        let mut nul_args = base.clone();
+        nul_args.args = vec!["bad\0arg".to_owned()];
+        assert!(nul_args.validate_common(&budget).is_err());
+
+        let mut max_env_count = base.clone();
+        for index in 0..256 {
+            max_env_count.env.insert(format!("KEY_{index}"), "v".to_owned());
+        }
+        assert!(max_env_count.validate_common(&budget).is_ok());
+        max_env_count.env.insert("KEY_256".to_owned(), "v".to_owned());
+        assert!(max_env_count.validate_common(&budget).is_err());
+
+        let mut max_env_key = base.clone();
+        max_env_key.env.insert("K".repeat(128), "v".to_owned());
+        assert!(max_env_key.validate_common(&budget).is_ok());
+        let mut over_env_key = base.clone();
+        over_env_key.env.insert("K".repeat(129), "v".to_owned());
+        assert!(over_env_key.validate_common(&budget).is_err());
+
+        for bad_key in ["", "A=B", "A\nB"] {
+            let mut bad_env = base.clone();
+            bad_env.env.insert(bad_key.to_owned(), "v".to_owned());
+            assert!(bad_env.validate_common(&budget).is_err(), "{bad_key:?}");
+        }
+
+        let mut max_env_val = base.clone();
+        max_env_val.env.insert("BIG".to_owned(), "v".repeat(16 * 1024));
+        assert!(max_env_val.validate_common(&budget).is_ok());
+        let mut over_env_val = base.clone();
+        over_env_val.env.insert("BIG".to_owned(), "v".repeat(16 * 1024 + 1));
+        assert!(over_env_val.validate_common(&budget).is_err());
+
+        let mut nul_env_val = base.clone();
+        nul_env_val.env.insert("NUL".to_owned(), "bad\0val".to_owned());
+        assert!(nul_env_val.validate_common(&budget).is_err());
     }
 
     #[test]

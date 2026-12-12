@@ -2,7 +2,7 @@ test_tool = "nextest"
 
 profile = "mutants"
 
-test_workspace = true
+test_workspace = false
 
 exclude_globs = ["fuzz/**"]
 

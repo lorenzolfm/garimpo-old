@@ -101,6 +101,11 @@ async fn local_runner_succeeds_captures_logs_and_isolates_directories_and_env() 
         wait_until_terminal(&local, &handle, std::time::Duration::from_secs(5)).await.unwrap();
     assert_eq!(state, runner::JobState::Succeeded);
 
+    let zero = local.read_logs(&handle, 0, 0).await.unwrap();
+    assert_eq!(zero.bytes, b"");
+    assert_eq!(zero.next_offset, 0);
+    assert!(!zero.complete);
+
     let first = local.read_logs(&handle, 0, 12).await.unwrap();
     assert_eq!(first.bytes.len(), 12);
     assert_eq!(first.next_offset, 12);
@@ -181,6 +186,10 @@ async fn local_runner_cancels_running_job_and_is_idempotent() {
     let handle = local.submit(&spec).await.unwrap();
     assert_eq!(local.poll(&handle).await.unwrap(), runner::JobState::Running);
 
+    let running_eof = local.read_logs(&handle, 10_000, 100).await.unwrap();
+    assert_eq!(running_eof.bytes, b"");
+    assert!(!running_eof.complete);
+
     local.cancel(&handle).await.unwrap();
     assert_eq!(local.poll(&handle).await.unwrap(), runner::JobState::Cancelled);
 
@@ -222,4 +231,38 @@ async fn local_runner_rejects_reserved_runner_environment_overrides() {
     spec.env.insert("GARIMPO_DATA_DIR".to_owned(), "/etc".to_owned());
     let err = local.submit(&spec).await.unwrap_err();
     assert!(matches!(err, runner::RunnerError::InvalidSpec { field: "env", .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn local_runner_rejects_preexisting_log_file_and_caps_large_reads() {
+    let temp = TempDir::new("local-bounds").unwrap();
+    let local = runner::LocalRunner::new(test_local_config(temp.path().to_path_buf())).unwrap();
+
+    let occupied_spec = sh_spec("printf 'never\\n'", 10);
+    let occupied_handle = runner::JobHandle::for_run(occupied_spec.run_id);
+    let occupied_dir = temp.path().join(occupied_handle.as_str());
+    std::fs::create_dir_all(&occupied_dir).unwrap();
+    std::fs::write(occupied_dir.join("run.log"), b"existing").unwrap();
+
+    let occupied_err = local.submit(&occupied_spec).await.unwrap_err();
+    assert!(matches!(occupied_err, runner::RunnerError::AlreadyExists { .. }), "{occupied_err:?}");
+
+    let big_spec = sh_spec("true", 10);
+    let big_handle = local.submit(&big_spec).await.unwrap();
+    let state =
+        wait_until_terminal(&local, &big_handle, std::time::Duration::from_secs(5)).await.unwrap();
+    assert_eq!(state, runner::JobState::Succeeded);
+
+    let job_dir = local.job_dir(&big_handle).await.unwrap();
+    let cap = 4 * 1024 * 1024;
+    std::fs::write(job_dir.join("run.log"), vec![b'x'; cap + 1]).unwrap();
+
+    let first = local.read_logs(&big_handle, 0, usize::MAX).await.unwrap();
+    assert_eq!(first.bytes.len(), cap);
+    assert_eq!(first.next_offset, u64::try_from(cap).unwrap());
+    assert!(!first.complete);
+
+    let second = local.read_logs(&big_handle, first.next_offset, usize::MAX).await.unwrap();
+    assert_eq!(second.bytes, b"x");
+    assert!(second.complete);
 }

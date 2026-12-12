@@ -70,3 +70,19 @@ impl std::error::Error for RunnerError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn error_source_exposes_underlying_io_error_only() {
+        let io_err = crate::error::RunnerError::Io {
+            context: "open file",
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing file"),
+        };
+        let source = std::error::Error::source(&io_err).unwrap();
+        assert!(source.to_string().contains("missing file"));
+
+        let not_found = crate::error::RunnerError::NotFound { handle: "garimpo-1".to_owned() };
+        assert!(std::error::Error::source(&not_found).is_none());
+    }
+}

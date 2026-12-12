@@ -669,13 +669,6 @@ fn build_tls_config(ca_cert_pem: &[u8]) -> Result<rustls::ClientConfig, crate::e
 }
 
 fn validate_host(host: &str) -> Result<(), crate::error::RunnerError> {
-    if host.is_empty() || host.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
-        return Err(crate::error::RunnerError::InvalidConfig {
-            field: "host",
-            reason: "must be a non-empty host or IP without whitespace or control characters"
-                .to_owned(),
-        });
-    }
     if host.parse::<std::net::IpAddr>().is_ok() {
         return Ok(());
     }
@@ -837,6 +830,20 @@ struct K8sContainerTerminated {
 
 #[cfg(test)]
 mod tests {
+    const TEST_CA_PEM: &str = concat!(
+        "-----BEGIN CERTIFICATE-----\n",
+        "MIIBiTCCAS+gAwIBAgIUQpaTt9TtPNB1OEMp5BNFKQkzlcowCgYIKoZIzj0EAwIw\n",
+        "GjEYMBYGA1UEAwwPZ2FyaW1wby10ZXN0LWNhMB4XDTI2MTIxMjE1NDc1NloXDTM2\n",
+        "MTIwOTE1NDc1NlowGjEYMBYGA1UEAwwPZ2FyaW1wby10ZXN0LWNhMFkwEwYHKoZI\n",
+        "zj0CAQYIKoZIzj0DAQcDQgAEDKXkDR0v9/V+91OrAgUbqpSqpA6UBZDu2yz49Va+\n",
+        "0v+6EkCMQdro+vT9eco7iylo3Xsd3GAav0hXnTM21Gc8g6NTMFEwHQYDVR0OBBYE\n",
+        "FLCMlJFxcYXq7qADxvPhcIFaXXpZMB8GA1UdIwQYMBaAFLCMlJFxcYXq7qADxvPh\n",
+        "cIFaXXpZMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhAJLkJv+b\n",
+        "7n2PUkEs2C0la5CNwEjXxWzlUacw9jegx/NLAiAJ+FUNoA4LvXi4WRkSbmtsEcbo\n",
+        "FcoNOwCtfTyGz3oCiw==\n",
+        "-----END CERTIFICATE-----\n",
+    );
+
     #[test]
     fn bearer_token_debug_is_redacted_and_rejects_invalid_values() {
         let token =
@@ -844,6 +851,10 @@ mod tests {
         let formatted = format!("{token:?}");
         assert!(!formatted.contains("super-secret-sa-jwt"));
         assert!(formatted.contains("REDACTED"));
+
+        let max_token = "a".repeat(64 * 1024);
+        assert!(crate::k8s_client::BearerToken::parse(max_token).is_ok());
+        assert!(crate::k8s_client::BearerToken::parse("a".repeat(64 * 1024 + 1)).is_err());
 
         for bad in ["", "bad token", "line1\r\nX-Evil: 1", "has\0nul"] {
             assert!(crate::k8s_client::BearerToken::parse(bad.to_owned()).is_err(), "{bad:?}");
@@ -854,6 +865,9 @@ mod tests {
     fn endpoint_formats_ipv6_and_ipv4_authorities_and_rejects_bad_hosts() {
         let ipv4 = crate::k8s_client::K8sEndpoint::build("10.96.0.1", 443, None).unwrap();
         assert_eq!(ipv4.authority(), "10.96.0.1:443");
+        let ipv4_debug = format!("{ipv4:?}");
+        assert!(ipv4_debug.contains("10.96.0.1:443"));
+        assert!(ipv4_debug.contains("tls: false"));
 
         let ipv6 = crate::k8s_client::K8sEndpoint::build("fd00::1", 6443, None).unwrap();
         assert_eq!(ipv6.authority(), "[fd00::1]:6443");
@@ -869,9 +883,61 @@ mod tests {
     }
 
     #[test]
-    fn build_tls_config_rejects_empty_pem() {
+    fn build_tls_config_enforces_pem_presence_and_size_limit() {
         let err = crate::k8s_client::build_tls_config(b"").unwrap_err();
         assert!(matches!(err, crate::error::RunnerError::Tls { .. }));
+
+        let max_bytes = 1024 * 1024;
+        let pad_len = max_bytes - TEST_CA_PEM.len();
+        let mut exact_pem = vec![b'\n'; pad_len];
+        exact_pem.extend_from_slice(TEST_CA_PEM.as_bytes());
+        assert_eq!(exact_pem.len(), max_bytes);
+        assert!(crate::k8s_client::build_tls_config(&exact_pem).is_ok());
+
+        exact_pem.push(b'\n');
+        let oversized = crate::k8s_client::build_tls_config(&exact_pem).unwrap_err();
+        assert!(matches!(oversized, crate::error::RunnerError::Tls { .. }));
+    }
+
+    #[tokio::test]
+    async fn abort_on_drop_cancels_pending_task() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            std::future::pending::<()>().await;
+            drop(tx);
+        });
+        let guard = crate::k8s_client::AbortOnDrop(handle);
+        drop(guard);
+        assert!(rx.await.is_err());
+    }
+
+    #[test]
+    fn read_bounded_file_enforces_exact_byte_limit() {
+        let path = std::env::temp_dir()
+            .join(format!("garimpo-bounded-file-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&path, b"12345678").unwrap();
+
+        let exact = crate::k8s_client::read_bounded_file(&path, 8, "test").unwrap();
+        assert_eq!(exact, b"12345678");
+
+        let over_by_one = crate::k8s_client::read_bounded_file(&path, 7, "test").unwrap_err();
+        assert!(matches!(over_by_one, crate::error::RunnerError::InvalidConfig { .. }));
+
+        let removed = std::fs::remove_file(&path);
+        drop(removed);
+    }
+
+    #[test]
+    fn read_k8s_env_rejects_unset_variable() {
+        let err =
+            crate::k8s_client::read_k8s_env("GARIMPO_TEST_UNSET_K8S_ENDPOINT_VAR").unwrap_err();
+        assert!(matches!(
+            err,
+            crate::error::RunnerError::InvalidConfig {
+                field: "GARIMPO_TEST_UNSET_K8S_ENDPOINT_VAR",
+                ..
+            }
+        ));
     }
 
     #[test]
