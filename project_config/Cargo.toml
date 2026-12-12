@@ -5,7 +5,11 @@ edition = "2024"
 publish = false
 
 [dependencies]
+ctutils = { workspace = true }
+hmac = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 toml = { workspace = true }
 
 [lints]

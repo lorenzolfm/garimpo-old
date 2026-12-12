@@ -1816,7 +1816,11 @@ dependencies = [
 name = "project_config"
 version = "0.1.0"
 dependencies = [
+ "ctutils",
+ "hmac",
  "serde",
+ "serde_json",
+ "sha2",
  "toml",
 ]
 

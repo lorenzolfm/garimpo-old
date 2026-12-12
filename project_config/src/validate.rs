@@ -393,7 +393,7 @@ fn is_valid_slug(value: &str) -> bool {
         return false;
     }
     let bytes = value.as_bytes();
-    assert_ne!(bytes, []);
+    assert_ne!(bytes, b"");
     assert!(bytes.len() <= SLUG_MAX_LEN);
     if !is_lower_alnum(bytes[0]) || !is_lower_alnum(bytes[bytes.len() - 1]) {
         return false;
@@ -419,7 +419,7 @@ fn is_valid_target_name(value: &str) -> bool {
         return false;
     }
     let bytes = value.as_bytes();
-    assert_ne!(bytes, []);
+    assert_ne!(bytes, b"");
     assert!(bytes.len() <= TARGET_NAME_MAX_LEN);
     if !bytes[0].is_ascii_lowercase() || !is_lower_alnum(bytes[bytes.len() - 1]) {
         return false;
@@ -465,7 +465,7 @@ fn is_valid_host_label(label: &str) -> bool {
         return false;
     }
     let bytes = label.as_bytes();
-    assert_ne!(bytes, []);
+    assert_ne!(bytes, b"");
     assert!(bytes.len() <= DNS_LABEL_MAX_LEN);
     if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
         return false;
@@ -575,7 +575,7 @@ fn is_valid_oci_path_segment(segment: &str) -> bool {
         return false;
     }
     let bytes = segment.as_bytes();
-    assert_ne!(bytes, []);
+    assert_ne!(bytes, b"");
     if !is_lower_alnum(bytes[0]) || !is_lower_alnum(bytes[bytes.len() - 1]) {
         return false;
     }
@@ -587,7 +587,7 @@ fn is_valid_oci_tag(value: &str) -> bool {
         return false;
     }
     let bytes = value.as_bytes();
-    assert_ne!(bytes, []);
+    assert_ne!(bytes, b"");
     assert!(bytes.len() <= OCI_TAG_MAX_LEN);
     if bytes[0] == b'.' || bytes[0] == b'-' {
         return false;
@@ -615,7 +615,7 @@ fn is_valid_oci_digest_algorithm(algorithm: &str) -> bool {
         return false;
     }
     let bytes = algorithm.as_bytes();
-    assert_ne!(bytes, []);
+    assert_ne!(bytes, b"");
     if !is_lower_alnum(bytes[0]) || !is_lower_alnum(bytes[bytes.len() - 1]) {
         return false;
     }
@@ -660,7 +660,7 @@ fn is_valid_nix_attr_segment(segment: &str) -> bool {
         return false;
     }
     let bytes = segment.as_bytes();
-    assert_ne!(bytes, []);
+    assert_ne!(bytes, b"");
     if !bytes[0].is_ascii_alphanumeric() && bytes[0] != b'_' {
         return false;
     }
@@ -672,7 +672,7 @@ fn is_valid_package_name(value: &str) -> bool {
         return false;
     }
     let bytes = value.as_bytes();
-    assert_ne!(bytes, []);
+    assert_ne!(bytes, b"");
     assert!(bytes.len() <= PACKAGE_NAME_MAX_LEN);
     if !bytes[0].is_ascii_alphabetic() {
         return false;
