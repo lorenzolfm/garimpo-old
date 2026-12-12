@@ -83,6 +83,7 @@ members = [
   "handlers",
   "keytext",
   "password",
+  "scheduler",
   "seal",
   "stop",
   "telemetry",
@@ -171,6 +172,7 @@ pin-project-lite = { version = "0.2.17", default-features = false }
 prost = { version = "0.14.4", features = ["derive"], default-features = false }
 prost-types = { version = "0.14.4", default-features = false }
 proptest = { version = "1.12.0", features = ["std"], default-features = false }
+scheduler = { path = "scheduler" }
 seal = { path = "seal" }
 serde = { version = "1.0.229", features = ["derive", "std"], default-features = false }
 serde_json = { version = "1.0.154", features = ["std"], default-features = false }
