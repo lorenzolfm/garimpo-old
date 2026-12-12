@@ -35,6 +35,7 @@
 
     to_nextest=false
     two_pass=true
+    sharded=false
     output_dir=
     previous=
     for arg in "$@"; do
@@ -65,8 +66,11 @@
             value="''${arg#-o}"
             output_dir="''${value#=}"
             ;;
+          --shard | --shard=*)
+            sharded=true
+            ;;
           --test-workspace | --test-workspace=* | --test-package | --test-package=* \
-            | --iterate | --shard | --shard=* | --list | --list-files | --check \
+            | --iterate | --list | --list-files | --check \
             | --emit-schema | --emit-schema=* | --completions | --completions=* \
             | --Zmutate-file | --Zmutate-file=* | -h | --help | --version)
             two_pass=false
@@ -114,6 +118,23 @@
         '
     }
 
+    missed_patterns() {
+      local files=()
+      local file
+      for file in "$output_dir/mutants.out/missed.txt" "$output_dir/mutants.out/timeout.txt"; do
+        if [ -f "$file" ]; then
+          files+=("$file")
+        fi
+      done
+      if [ "''${#files[@]}" -eq 0 ]; then
+        return 0
+      fi
+      jq --raw-input --raw-output '
+        select(length > 0)
+        | "^" + gsub("(?<c>[\\\\.^$|?*+()\\[\\]{}])"; "\\\(.c)") + "$"
+      ' "''${files[@]}"
+    }
+
     run_mutants() {
       if [ "$two_pass" = false ]; then
         (cd "$OLDPWD" && cargo mutants --dir "$root" --workspace "$@")
@@ -141,10 +162,62 @@
       for package in "''${dependents[@]}"; do
         test_args+=(--test-package "$package")
       done
+      if [ "$sharded" = false ]; then
+        (
+          cd "$OLDPWD"
+          cargo mutants --dir "$root" --workspace --iterate --test-workspace=false \
+            "''${test_args[@]}" "$@"
+        )
+        return
+      fi
+
+      local patterns=()
+      mapfile -t patterns < <(cd "$OLDPWD" && missed_patterns)
+      wait "$!"
+      if [ "''${#patterns[@]}" -eq 0 ]; then
+        echo "dev mutants: pass 1 exited 2 with no missed or timed-out mutant to re-test" >&2
+        return "$pass1_status"
+      fi
+
+      local re_args=()
+      local pattern
+      for pattern in "''${patterns[@]}"; do
+        re_args+=(--re "$pattern")
+      done
+
+      local pass2_args=()
+      local in_nextest=false
+      local skip_value=false
+      local arg
+      for arg in "$@"; do
+        if [ "$in_nextest" = true ]; then
+          pass2_args+=("$arg")
+          continue
+        fi
+        if [ "$skip_value" = true ]; then
+          skip_value=false
+          continue
+        fi
+        case "$arg" in
+          --)
+            in_nextest=true
+            pass2_args+=("$arg")
+            ;;
+          --shard | --sharding | -F | --re)
+            skip_value=true
+            ;;
+          --shard=* | --sharding=* | --re=* | -F?*)
+            ;;
+          *)
+            pass2_args+=("$arg")
+            ;;
+        esac
+      done
+
       (
         cd "$OLDPWD"
-        cargo mutants --dir "$root" --workspace --iterate --test-workspace=false \
-          "''${test_args[@]}" "$@"
+        cargo mutants --dir "$root" --workspace --test-workspace=false \
+          "''${test_args[@]}" "''${re_args[@]}" "''${pass2_args[@]}"
       )
     }
 
