@@ -901,9 +901,8 @@ fn glob_matches(pattern: &[u8], text: &[u8]) -> bool {
             p += 1;
             t += 1;
         } else if let Some((star_p, star_t)) = star {
-            p = star_p + 1;
+            p = star_p;
             t = star_t + 1;
-            star = Some((star_p, star_t + 1));
         } else {
             return false;
         }
@@ -1005,9 +1004,6 @@ impl TitleTemplate {
 pub fn format_value(value: f64) -> String {
     if !value.is_finite() {
         return value.to_string();
-    }
-    if value.fract() == 0.0 && value.abs() < 1e15 {
-        return format!("{value:.0}");
     }
     let shown = format!("{value:.3}");
     shown.trim_end_matches('0').trim_end_matches('.').to_owned()

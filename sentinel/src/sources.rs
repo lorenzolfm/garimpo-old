@@ -235,12 +235,7 @@ fn check_labels(labels: &std::collections::BTreeMap<String, String>) -> Result<(
 }
 
 pub fn parse_value(text: &str) -> Result<f64, SourceError> {
-    match text {
-        "NaN" => Ok(f64::NAN),
-        "+Inf" | "Inf" => Ok(f64::INFINITY),
-        "-Inf" => Ok(f64::NEG_INFINITY),
-        _ => text.parse::<f64>().map_err(|_| SourceError::InvalidValue { value: text.to_owned() }),
-    }
+    text.parse::<f64>().map_err(|_| SourceError::InvalidValue { value: text.to_owned() })
 }
 
 pub fn parse_vector(body: &[u8]) -> Result<Vec<Sample>, SourceError> {
@@ -286,16 +281,12 @@ pub fn parse_streams(body: &[u8]) -> Result<Vec<LogLine>, SourceError> {
     }
     let mut lines: Vec<LogLine> = Vec::with_capacity(total);
     for item in items {
-        for (timestamp_ns, line) in item.values {
-            let line = if line.len() > LINE_MAX_BYTES {
-                let mut end = LINE_MAX_BYTES;
-                while !line.is_char_boundary(end) {
-                    end -= 1;
-                }
-                line[..end].to_owned()
-            } else {
-                line
-            };
+        for (timestamp_ns, mut line) in item.values {
+            let mut end = line.len().min(LINE_MAX_BYTES);
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            line.truncate(end);
             lines.push(LogLine { timestamp_ns, line });
         }
     }

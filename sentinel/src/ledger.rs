@@ -3,7 +3,17 @@ pub const MARKER_PREFIX: &str = "<!-- garimpo-sentinel:v1 ";
 pub const MARKER_SUFFIX: &str = " -->";
 pub const ENTRIES_MAX: usize = 5_000;
 
-const MARKER_MAX_LEN: usize = 160;
+const MARKER_MAX_LEN: usize = 128;
+
+const _: () = assert!(
+    MARKER_MAX_LEN
+        == MARKER_PREFIX.len()
+            + "fingerprint=".len()
+            + crate::fingerprint::HEX_LEN
+            + " probe=".len()
+            + crate::config::PROBE_NAME_MAX_LEN
+            + MARKER_SUFFIX.len()
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]

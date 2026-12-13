@@ -108,3 +108,223 @@ fn oversized_bodies_are_refused_before_parsing() {
         Err(sentinel::sources::SourceError::TooLarge { .. })
     ));
 }
+
+const SIXTEEN_MIB: usize = 16 * 1024 * 1024;
+const SIXTY_FOUR_KIB: usize = 64 * 1024;
+
+fn padded(json: &str, len: usize) -> Vec<u8> {
+    let mut body = json.as_bytes().to_vec();
+    body.resize(len, b' ');
+    body
+}
+
+fn vector_body(series: &[serde_json::Value]) -> Vec<u8> {
+    serde_json::json!({"status": "success", "data": {"resultType": "vector", "result": series}})
+        .to_string()
+        .into_bytes()
+}
+
+fn series(labels: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"metric": labels, "value": [1, "1"]})
+}
+
+fn streams_body(values: &[(String, String)]) -> Vec<u8> {
+    serde_json::json!({"status": "success", "data": {"resultType": "streams",
+        "result": [{"stream": {}, "values": values}]}})
+    .to_string()
+    .into_bytes()
+}
+
+fn alert(state: &str, generator_url: &str) -> serde_json::Value {
+    serde_json::json!({"labels": {"alertname": "a"}, "annotations": {},
+        "startsAt": "2026-12-12T20:00:00Z", "generatorURL": generator_url,
+        "status": {"state": state}})
+}
+
+fn too_many(what: &'static str, count: usize, max: usize) -> sentinel::sources::SourceError {
+    sentinel::sources::SourceError::TooMany { what, count, max }
+}
+
+#[test]
+fn a_body_of_exactly_sixteen_mebibytes_is_parsed() {
+    let vector =
+        padded(r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#, SIXTEEN_MIB);
+    assert_eq!(sentinel::sources::parse_vector(&vector).unwrap(), []);
+    let alerts = padded("[]", SIXTEEN_MIB);
+    assert_eq!(sentinel::sources::parse_alerts(&alerts).unwrap(), []);
+    let over = padded("[]", SIXTEEN_MIB + 1);
+    assert_eq!(
+        sentinel::sources::parse_alerts(&over).unwrap_err(),
+        sentinel::sources::SourceError::TooLarge { bytes: SIXTEEN_MIB + 1, max: SIXTEEN_MIB }
+    );
+}
+
+#[test]
+fn prometheus_special_values_parse_as_floats() {
+    assert!(sentinel::sources::parse_value("NaN").unwrap().is_nan());
+    assert_eq!(sentinel::sources::parse_value("+Inf").unwrap(), f64::INFINITY);
+    assert_eq!(sentinel::sources::parse_value("Inf").unwrap(), f64::INFINITY);
+    assert_eq!(sentinel::sources::parse_value("-Inf").unwrap(), f64::NEG_INFINITY);
+    assert_eq!(sentinel::sources::parse_value("-2.5e3").unwrap(), -2500.0);
+    assert_eq!(
+        sentinel::sources::parse_value("").unwrap_err(),
+        sentinel::sources::SourceError::InvalidValue { value: String::new() }
+    );
+}
+
+#[test]
+fn a_scalar_result_keeps_its_value() {
+    let body = br#"{"status":"success","data":{"resultType":"scalar","result":[1.0,"-Inf"]}}"#;
+    let samples = sentinel::sources::parse_vector(body).unwrap();
+    assert_eq!(
+        samples,
+        [sentinel::sources::Sample::new(std::collections::BTreeMap::new(), f64::NEG_INFINITY)]
+    );
+}
+
+#[test]
+fn a_failed_query_without_an_error_type_reports_its_status() {
+    let body = br#"{"status":"error"}"#;
+    assert_eq!(
+        sentinel::sources::parse_vector(body).unwrap_err(),
+        sentinel::sources::SourceError::Failed {
+            error_type: "error".to_owned(),
+            error: String::new()
+        }
+    );
+}
+
+#[test]
+fn a_successful_response_without_data_is_refused() {
+    let body = br#"{"status":"success"}"#;
+    assert!(matches!(
+        sentinel::sources::parse_streams(body),
+        Err(sentinel::sources::SourceError::Json { .. })
+    ));
+}
+
+#[test]
+fn a_vector_holds_at_most_ten_thousand_series() {
+    let max = sentinel::sources::SERIES_MAX;
+    let one = series(&serde_json::json!({}));
+    let full = vector_body(&vec![one.clone(); max]);
+    assert_eq!(sentinel::sources::parse_vector(&full).unwrap().len(), max);
+    let over = vector_body(&vec![one; max + 1]);
+    assert_eq!(
+        sentinel::sources::parse_vector(&over).unwrap_err(),
+        too_many("series", max + 1, max)
+    );
+}
+
+#[test]
+fn a_series_holds_a_bounded_number_of_labels() {
+    let max = sentinel::sources::LABELS_PER_SERIES_MAX;
+    let labels = |count: usize| -> serde_json::Value {
+        (0..count).map(|index| (format!("l{index}"), serde_json::json!("v"))).collect()
+    };
+    let full = vector_body(&[series(&labels(max))]);
+    assert_eq!(sentinel::sources::parse_vector(&full).unwrap()[0].labels().len(), max);
+    let over = vector_body(&[series(&labels(max + 1))]);
+    assert_eq!(
+        sentinel::sources::parse_vector(&over).unwrap_err(),
+        too_many("labels on one series", max + 1, max)
+    );
+}
+
+#[test]
+fn a_label_value_holds_a_bounded_number_of_bytes() {
+    let max = sentinel::sources::LABEL_VALUE_MAX_BYTES;
+    let full = vector_body(&[series(&serde_json::json!({"pod": "p".repeat(max)}))]);
+    assert_eq!(
+        sentinel::sources::parse_vector(&full).unwrap()[0].label("pod").map(str::len),
+        Some(max)
+    );
+    let over = vector_body(&[series(&serde_json::json!({"pod": "p".repeat(max + 1)}))]);
+    assert_eq!(
+        sentinel::sources::parse_vector(&over).unwrap_err(),
+        too_many("bytes in one label value", max + 1, max)
+    );
+    let alerts = serde_json::json!([{"labels": {"pod": "p".repeat(max + 1)},
+        "startsAt": "2026-12-12T20:00:00Z"}]);
+    assert_eq!(
+        sentinel::sources::parse_alerts(alerts.to_string().as_bytes()).unwrap_err(),
+        too_many("bytes in one label value", max + 1, max)
+    );
+}
+
+#[test]
+fn log_lines_keep_their_nanosecond_timestamps() {
+    let body = streams_body(&[("1797107116489612176".to_owned(), "x".to_owned())]);
+    let lines = sentinel::sources::parse_streams(&body).unwrap();
+    assert_eq!(lines[0].timestamp_ns(), "1797107116489612176");
+}
+
+#[test]
+fn a_response_holds_at_most_five_thousand_log_lines() {
+    let max = sentinel::sources::LINES_MAX;
+    let values = |count: usize| -> Vec<(String, String)> {
+        (0..count).map(|index| (index.to_string(), "x".to_owned())).collect()
+    };
+    assert_eq!(sentinel::sources::parse_streams(&streams_body(&values(max))).unwrap().len(), max);
+    assert_eq!(
+        sentinel::sources::parse_streams(&streams_body(&values(max + 1))).unwrap_err(),
+        too_many("log lines", max + 1, max)
+    );
+}
+
+#[test]
+fn long_log_lines_are_cut_at_sixty_four_kibibytes() {
+    let exact = "a".repeat(SIXTY_FOUR_KIB);
+    let longer = "b".repeat(SIXTY_FOUR_KIB + 1);
+    let body = streams_body(&[("2".to_owned(), exact.clone()), ("1".to_owned(), longer)]);
+    let lines = sentinel::sources::parse_streams(&body).unwrap();
+    assert_eq!(lines[0].line(), exact);
+    assert_eq!(lines[1].line(), "b".repeat(SIXTY_FOUR_KIB));
+}
+
+#[test]
+fn a_cut_never_splits_a_character() {
+    let line = format!("a{}", "é".repeat(SIXTY_FOUR_KIB));
+    let lines = sentinel::sources::parse_streams(&streams_body(&[("1".to_owned(), line)])).unwrap();
+    assert_eq!(lines[0].line().len(), SIXTY_FOUR_KIB - 1);
+    assert!(lines[0].line().ends_with('é'));
+}
+
+#[test]
+fn a_response_holds_at_most_five_thousand_alerts() {
+    let max = sentinel::sources::ALERTS_MAX;
+    let one = alert("active", "");
+    let full = serde_json::Value::Array(vec![one.clone(); max]).to_string();
+    assert_eq!(sentinel::sources::parse_alerts(full.as_bytes()).unwrap().len(), max);
+    let over = serde_json::Value::Array(vec![one; max + 1]).to_string();
+    assert_eq!(
+        sentinel::sources::parse_alerts(over.as_bytes()).unwrap_err(),
+        too_many("alerts", max + 1, max)
+    );
+}
+
+#[test]
+fn alert_states_and_generator_links_are_kept() {
+    let body = serde_json::json!([
+        alert("unprocessed", "https://grafana.example/alerting/x"),
+        alert("suppressed", "http://grafana.local/x"),
+        alert("active", "ftp://grafana.example/x"),
+        alert("anything-else", ""),
+    ])
+    .to_string();
+    let alerts = sentinel::sources::parse_alerts(body.as_bytes()).unwrap();
+    let seen: Vec<(sentinel::sources::AlertState, Option<&str>)> =
+        alerts.iter().map(|alert| (alert.state(), alert.generator_url())).collect();
+    assert_eq!(
+        seen,
+        [
+            (
+                sentinel::sources::AlertState::Unprocessed,
+                Some("https://grafana.example/alerting/x")
+            ),
+            (sentinel::sources::AlertState::Suppressed, Some("http://grafana.local/x")),
+            (sentinel::sources::AlertState::Active, None),
+            (sentinel::sources::AlertState::Active, None),
+        ]
+    );
+}

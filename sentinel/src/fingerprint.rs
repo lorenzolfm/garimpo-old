@@ -46,7 +46,7 @@ impl Fingerprint {
             let (Some(high), Some(low)) = (nibble(pair[0]), nibble(pair[1])) else {
                 return Err(InvalidFingerprint);
             };
-            bytes[index] = (high << 4) | low;
+            bytes[index] = high * 16 + low;
         }
         Ok(Self(bytes))
     }

@@ -120,7 +120,7 @@ fn strip_timestamp(line: &str) -> &str {
     if !is_date {
         return line;
     }
-    let mut end = opened + 10;
+    let mut end = opened;
     while let Some(byte) = bytes.get(end) {
         if byte.is_ascii_digit() || b"-:.,TZ+".contains(byte) {
             end += 1;
@@ -210,10 +210,7 @@ fn mask_word(word: &str) -> std::borrow::Cow<'_, str> {
     }
     let leading = bytes.iter().take_while(|byte| byte.is_ascii_digit()).count();
     let unit = &word[leading..];
-    if leading > 0
-        && unit.len() <= UNIT_MAX_LEN
-        && unit.bytes().all(|byte| byte.is_ascii_alphabetic())
-    {
+    if unit.len() <= UNIT_MAX_LEN && unit.bytes().all(|byte| byte.is_ascii_alphabetic()) {
         return std::borrow::Cow::Owned(format!("{NUMBER}{unit}"));
     }
     if bytes.len() >= HEX_MIN_LEN && bytes.iter().all(u8::is_ascii_hexdigit) {
