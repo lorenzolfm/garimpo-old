@@ -943,6 +943,7 @@ dependencies = [
  "axum",
  "base64",
  "blind_index",
+ "bytes",
  "database",
  "database_runtime",
  "deadpool",
@@ -950,6 +951,10 @@ dependencies = [
  "features",
  "flate2",
  "handlers",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry_sdk",
@@ -957,7 +962,9 @@ dependencies = [
  "proptest",
  "prost",
  "prost-types",
+ "rustls",
  "seal",
+ "sentinel",
  "serde",
  "serde_json",
  "sha2",
@@ -966,6 +973,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-postgres",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "tonic",
@@ -980,6 +988,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "webauthn",
+ "webpki-roots",
  "zeroize",
 ]
 
@@ -3022,6 +3031,15 @@ dependencies = [
  "serde_json",
  "sha2",
  "webauthn",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]

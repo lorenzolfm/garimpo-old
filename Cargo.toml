@@ -9,20 +9,27 @@ publish = false
 [dependencies]
 axum = { workspace = true, features = ["tokio"] }
 blind_index = { workspace = true }
+bytes = { workspace = true }
 database = { workspace = true }
 database_runtime = { workspace = true }
 features = { workspace = true }
 handlers = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
 opentelemetry = { workspace = true, features = ["metrics"] }
 password = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
+rustls = { workspace = true }
 seal = { workspace = true }
+sentinel = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 stop = { workspace = true }
 telemetry = { workspace = true }
-time = { workspace = true, features = ["formatting"] }
+time = { workspace = true, features = ["formatting", "parsing"] }
 tokio = { workspace = true, features = [
   "macros",
   "net",
@@ -31,6 +38,7 @@ tokio = { workspace = true, features = [
   "sync",
   "time",
 ] }
+tokio-rustls = { workspace = true }
 tokio-util = { workspace = true, features = ["rt"] }
 tonic = { workspace = true, features = ["server"] }
 tonic-health = { workspace = true }
@@ -39,6 +47,7 @@ tower = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["serde"] }
 webauthn = { workspace = true }
+webpki-roots = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
@@ -215,6 +224,7 @@ tracing-subscriber = { version = "0.3.23", features = [
 ], default-features = false }
 webauthn = { path = "webauthn" }
 uuid = { version = "1.29.0", features = ["std"], default-features = false }
+webpki-roots = { version = "1.0.12", default-features = false }
 zeroize = { version = "1.9.1", features = ["alloc"], default-features = false }
 
 [profile.release]

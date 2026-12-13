@@ -88,6 +88,45 @@ impl Settings {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SentinelSettings {
+    pub(crate) config: std::path::PathBuf,
+    pub(crate) grafana_url: String,
+    pub(crate) grafana_token_file: std::path::PathBuf,
+    pub(crate) github_token_file: std::path::PathBuf,
+    pub(crate) github_login: Option<String>,
+    pub(crate) github_api: String,
+}
+
+impl SentinelSettings {
+    pub(crate) fn read() -> Result<Self, String> {
+        #[expect(clippy::disallowed_methods, reason = "this is the one reader of the environment")]
+        let process = |key: &str| std::env::var(key);
+        Self::from_process(process)
+    }
+
+    fn from_process<P: Process>(process: P) -> Result<Self, String> {
+        let read = |key: &str| -> Result<Option<String>, String> {
+            match process(key) {
+                Ok(value) if value.trim().is_empty() => Ok(None),
+                Ok(value) => Ok(Some(value.trim().to_owned())),
+                Err(std::env::VarError::NotPresent) => Ok(None),
+                Err(std::env::VarError::NotUnicode(_)) => Err(format!("{key}: not UTF-8")),
+            }
+        };
+        let required = |key: &str| read(key)?.ok_or_else(|| format!("{key}: not set"));
+        Ok(Self {
+            config: std::path::PathBuf::from(required("SENTINEL_CONFIG")?),
+            grafana_url: required("GRAFANA_URL")?,
+            grafana_token_file: std::path::PathBuf::from(required("GRAFANA_TOKEN_FILE")?),
+            github_token_file: std::path::PathBuf::from(required("GITHUB_TOKEN_FILE")?),
+            github_login: read("SENTINEL_GITHUB_LOGIN")?,
+            github_api: read("SENTINEL_GITHUB_API")?
+                .unwrap_or_else(|| garimpo::sentinel::github::API.to_owned()),
+        })
+    }
+}
+
 pub(crate) const fn key_setting(id: seal::KeyId) -> &'static str {
     match id {
         seal::KeyId::Sensitive => "CIPHER_KEY_SENSITIVE",
@@ -433,6 +472,15 @@ fn layer(
 
 #[cfg(test)]
 mod tests {
+    const SENTINEL_KEYS: [&str; 6] = [
+        "SENTINEL_CONFIG",
+        "GRAFANA_URL",
+        "GRAFANA_TOKEN_FILE",
+        "GITHUB_TOKEN_FILE",
+        "SENTINEL_GITHUB_LOGIN",
+        "SENTINEL_GITHUB_API",
+    ];
+
     fn process(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Result<String, std::env::VarError> {
         let pairs: std::collections::BTreeMap<String, String> =
             pairs.iter().map(|&(key, value)| (key.to_owned(), value.to_owned())).collect();
@@ -456,6 +504,38 @@ mod tests {
         key: &str,
     ) -> Result<String, String> {
         sources.secret::<String>(key).map(|secret| secret.0)
+    }
+
+    #[test]
+    fn sentinel_settings_need_their_four_keys_and_default_the_rest() {
+        let all = [
+            ("SENTINEL_CONFIG", "/etc/sentinel/sentinel.toml"),
+            ("GRAFANA_URL", "http://grafana.monitoring:3000"),
+            ("GRAFANA_TOKEN_FILE", "/run/secrets/grafana"),
+            ("GITHUB_TOKEN_FILE", "/run/secrets/github"),
+        ];
+        let settings = crate::environment::SentinelSettings::from_process(process(&all)).unwrap();
+        assert_eq!(settings.github_api, "https://api.github.com");
+        assert_eq!(settings.github_login, None);
+        for missing in 0..all.len() {
+            let fewer: Vec<(&str, &str)> = all
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != missing)
+                .map(|(_, pair)| *pair)
+                .collect();
+            let error =
+                crate::environment::SentinelSettings::from_process(process(&fewer)).unwrap_err();
+            assert_eq!(error, format!("{}: not set", all[missing].0));
+        }
+        let mut with_login = all.to_vec();
+        with_login.push(("SENTINEL_GITHUB_LOGIN", " garimpo-sentinel[bot] "));
+        let settings =
+            crate::environment::SentinelSettings::from_process(process(&with_login)).unwrap();
+        assert_eq!(settings.github_login.as_deref(), Some("garimpo-sentinel[bot]"));
+        assert!(SENTINEL_KEYS.iter().all(|key| {
+            !include_str!("../.env").lines().any(|line| line.starts_with(&format!("{key}=")))
+        }));
     }
 
     #[test]

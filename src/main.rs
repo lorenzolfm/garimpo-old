@@ -35,6 +35,10 @@ const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < crate::shutdown::FL
 #[tokio::main]
 async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let command = crate::commands::Command::parse(std::env::args_os().skip(1))?;
+    if let crate::commands::Command::SentinelSweep(options) = command {
+        let settings = crate::environment::SentinelSettings::read()?;
+        return Ok(crate::commands::sentinel_sweep(settings, options).await?);
+    }
     let settings = crate::environment::Settings::read()?;
     match command {
         crate::commands::Command::Serve => serve(settings).await,
@@ -50,6 +54,11 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             crate::commands::admin_remove_passkeys(settings).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
+        crate::commands::Command::SentinelSweep(options) => Ok(crate::commands::sentinel_sweep(
+            crate::environment::SentinelSettings::read()?,
+            options,
+        )
+        .await?),
     }
 }
 

@@ -1,7 +1,8 @@
 use std::io::BufRead as _;
 
 const USAGE: &str = "usage: garimpo, to serve, or garimpo admin create, garimpo admin \
-                     deactivate or garimpo admin remove-passkeys, with the email on stdin";
+                     deactivate or garimpo admin remove-passkeys, with the email on stdin, or \
+                     garimpo sentinel sweep [--act] [--bodies]";
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Command {
@@ -9,6 +10,7 @@ pub(crate) enum Command {
     AdminCreate,
     AdminDeactivate,
     AdminRemovePasskeys,
+    SentinelSweep(garimpo::sentinel::sweep::Options),
 }
 
 impl Command {
@@ -30,9 +32,85 @@ impl Command {
             [admin, remove] if admin == "admin" && remove == "remove-passkeys" => {
                 Ok(Self::AdminRemovePasskeys)
             },
+            [sentinel, sweep, flags @ ..] if sentinel == "sentinel" && sweep == "sweep" => {
+                let mut options = garimpo::sentinel::sweep::Options::default();
+                for flag in flags {
+                    let slot = match flag.as_str() {
+                        "--act" => &mut options.act,
+                        "--bodies" => &mut options.bodies,
+                        _ => return Err(format!("{flag}: unknown: {USAGE}")),
+                    };
+                    if *slot {
+                        return Err(format!("{flag}: given twice: {USAGE}"));
+                    }
+                    *slot = true;
+                }
+                Ok(Self::SentinelSweep(options))
+            },
             _ => Err(USAGE.to_owned()),
         }
     }
+}
+
+pub(crate) async fn sentinel_sweep(
+    settings: crate::environment::SentinelSettings,
+    options: garimpo::sentinel::sweep::Options,
+) -> Result<std::process::ExitCode, String> {
+    let text = read_bounded(&settings.config, sentinel::config::CONFIG_BYTES_MAX)
+        .map_err(|error| format!("SENTINEL_CONFIG={}: {error}", settings.config.display()))?;
+    let config = sentinel::config::parse(&text)
+        .map_err(|error| format!("SENTINEL_CONFIG={}: {error}", settings.config.display()))?;
+    let grafana = garimpo::sentinel::http::Client::new(
+        garimpo::sentinel::http::Endpoint::parse(&settings.grafana_url)
+            .map_err(|error| format!("GRAFANA_URL: {error}"))?,
+        garimpo::sentinel::http::Token::read(&settings.grafana_token_file)
+            .map_err(|error| format!("GRAFANA_TOKEN_FILE: {error}"))?,
+        garimpo::sentinel::grafana::ACCEPT,
+    )
+    .map_err(|error| error.to_string())?;
+    let github = garimpo::sentinel::http::Client::new(
+        garimpo::sentinel::http::Endpoint::parse(&settings.github_api)
+            .map_err(|error| format!("SENTINEL_GITHUB_API: {error}"))?,
+        garimpo::sentinel::http::Token::read(&settings.github_token_file)
+            .map_err(|error| format!("GITHUB_TOKEN_FILE: {error}"))?,
+        garimpo::sentinel::github::ACCEPT,
+    )
+    .map_err(|error| error.to_string())?
+    .with_header("x-github-api-version", "2022-11-28");
+    let (grafana, github) = (
+        garimpo::sentinel::grafana::Grafana::new(grafana),
+        garimpo::sentinel::github::GitHub::new(github),
+    );
+    let clients = garimpo::sentinel::sweep::Clients {
+        grafana: &grafana,
+        github: &github,
+        login: settings.github_login.as_deref(),
+    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a sweep runs outside the database, so the wall clock is its one time"
+    )]
+    let now = time::OffsetDateTime::now_utc();
+    let mut out = std::io::stdout();
+    let outcome = garimpo::sentinel::sweep::sweep(&config, &clients, now, options, &mut out)
+        .await
+        .map_err(|error| format!("sentinel sweep: {error}"))?;
+    if outcome.clean() {
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
+    Ok(std::process::ExitCode::FAILURE)
+}
+
+fn read_bounded(path: &std::path::Path, max: usize) -> Result<String, String> {
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut text = String::new();
+    let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+    std::io::Read::read_to_string(&mut std::io::Read::take(file, limit), &mut text)
+        .map_err(|error| error.to_string())?;
+    if text.len() > max {
+        return Err(format!("over {max} bytes"));
+    }
+    Ok(text)
 }
 
 pub(crate) async fn admin_create(settings: crate::environment::Settings) -> Result<(), String> {
@@ -473,6 +551,27 @@ mod tests {
             parse(&["admin", "remove-passkeys"]),
             Ok(crate::commands::Command::AdminRemovePasskeys)
         );
+    }
+
+    #[test]
+    fn a_sentinel_sweep_is_a_dry_run_unless_it_acts() {
+        let sweep = |act, bodies| {
+            Ok(crate::commands::Command::SentinelSweep(garimpo::sentinel::sweep::Options {
+                act,
+                bodies,
+            }))
+        };
+        assert_eq!(parse(&["sentinel", "sweep"]), sweep(false, false));
+        assert_eq!(parse(&["sentinel", "sweep", "--act"]), sweep(true, false));
+        assert_eq!(parse(&["sentinel", "sweep", "--bodies", "--act"]), sweep(true, true));
+        for refused in [
+            &["sentinel"][..],
+            &["sentinel", "sweep", "--act", "--act"],
+            &["sentinel", "sweep", "--yes"],
+            &["sentinel", "act"],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
     }
 
     #[test]
