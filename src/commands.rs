@@ -554,6 +554,34 @@ mod tests {
     }
 
     #[test]
+    fn a_bounded_read_returns_the_file_up_to_its_bound_and_refuses_more() {
+        let path = std::env::temp_dir().join(format!("garimpo-bounded-{}", std::process::id()));
+        std::fs::write(&path, "abc").unwrap();
+        assert_eq!(crate::commands::read_bounded(&path, 3), Ok("abc".to_owned()));
+        assert_eq!(crate::commands::read_bounded(&path, 4), Ok("abc".to_owned()));
+        assert_eq!(crate::commands::read_bounded(&path, 2), Err("over 2 bytes".to_owned()));
+        std::fs::remove_file(&path).unwrap();
+        assert!(crate::commands::read_bounded(&path, 3).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_sentinel_sweep_without_its_config_fails_before_any_request() {
+        let settings = crate::environment::SentinelSettings {
+            config: std::path::PathBuf::from("/nonexistent/sentinel.toml"),
+            grafana_url: "http://127.0.0.1:9".to_owned(),
+            grafana_token_file: std::path::PathBuf::from("/nonexistent/grafana"),
+            github_token_file: std::path::PathBuf::from("/nonexistent/github"),
+            github_login: None,
+            github_api: "http://127.0.0.1:9".to_owned(),
+        };
+        let error =
+            crate::commands::sentinel_sweep(settings, garimpo::sentinel::sweep::Options::default())
+                .await
+                .unwrap_err();
+        assert!(error.starts_with("SENTINEL_CONFIG=/nonexistent/sentinel.toml: "), "{error}");
+    }
+
+    #[test]
     fn a_sentinel_sweep_is_a_dry_run_unless_it_acts() {
         let sweep = |act, bodies| {
             Ok(crate::commands::Command::SentinelSweep(garimpo::sentinel::sweep::Options {

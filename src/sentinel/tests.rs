@@ -527,7 +527,16 @@ async fn only_the_first_subjects_of_a_log_probe_have_their_lines_sampled() {
     let fake = Fake::start(route).await;
     let (outcome, out) = run(&fake, false).await;
     assert_eq!(outcome.unwrap().findings, 27, "{out}");
-    let sampled = fake.seen().iter().filter(|seen| seen.target.contains("/query_range?")).count();
+    let windows: Vec<String> = fake
+        .seen()
+        .into_iter()
+        .filter(|seen| seen.target.contains("/query_range?"))
+        .map(|seen| seen.target)
+        .collect();
+    assert!(windows.iter().all(|target| {
+        target.contains("&start=2026-12-12T23%3A40%3A00Z&end=2026-12-13T00%3A40%3A00Z&")
+    }));
+    let sampled = windows.len();
     assert_eq!(sampled, crate::sentinel::sweep::SAMPLED_SUBJECTS_MAX);
 }
 
@@ -580,6 +589,7 @@ fn a_token_file_is_trimmed_bounded_and_must_hold_one_token() {
     let read = |path: &std::path::Path| crate::sentinel::http::Token::read(path).map(|_| ());
     assert!(read(&write("good", b"  ghp_abc\n")).is_ok());
     let limit = crate::sentinel::http::TOKEN_FILE_BYTES_MAX;
+    assert_eq!(limit, 65_536);
     assert!(read(&write("at-limit", &vec![b'a'; limit])).is_ok());
     let over = read(&write("over", &vec![b'a'; limit + 1])).unwrap_err().to_string();
     assert!(over.ends_with(&format!("over {limit} bytes")), "{over}");
@@ -589,4 +599,22 @@ fn a_token_file_is_trimmed_bounded_and_must_hold_one_token() {
     assert!(read(&write("two", b"a b")).is_err());
     assert!(read(&directory.join("missing")).is_err());
     std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn endpoints_are_at_most_2048_bytes() {
+    let base = "http://grafana.local/";
+    let longest = format!("{base}{}", "a".repeat(2048 - base.len()));
+    assert!(crate::sentinel::http::Endpoint::parse(&longest).is_ok());
+    let error = crate::sentinel::http::Endpoint::parse(&format!("{longest}a")).unwrap_err();
+    assert!(error.to_string().ends_with(": longer than 2048 bytes"), "{error}");
+}
+
+#[test]
+fn a_client_prints_its_endpoint_and_never_its_token() {
+    let printed = format!("{:?}", client("http://grafana.local:3000", "application/json"));
+    assert!(printed.starts_with("Client { endpoint: Endpoint {"), "{printed}");
+    assert!(printed.contains("grafana.local"), "{printed}");
+    assert!(printed.contains("Token([REDACTED])"), "{printed}");
+    assert!(!printed.contains("s3cret-token"), "{printed}");
 }

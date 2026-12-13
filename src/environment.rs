@@ -533,6 +533,10 @@ mod tests {
         let settings =
             crate::environment::SentinelSettings::from_process(process(&with_login)).unwrap();
         assert_eq!(settings.github_login.as_deref(), Some("garimpo-sentinel[bot]"));
+        let mut blank = all.to_vec();
+        blank.push(("SENTINEL_GITHUB_LOGIN", "   "));
+        let settings = crate::environment::SentinelSettings::from_process(process(&blank)).unwrap();
+        assert_eq!(settings.github_login, None);
         assert!(SENTINEL_KEYS.iter().all(|key| {
             !include_str!("../.env").lines().any(|line| line.starts_with(&format!("{key}=")))
         }));
