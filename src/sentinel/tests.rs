@@ -168,8 +168,67 @@ fn homelab(method: &str, target: &str, body: &str) -> (u16, String) {
             let repo = path.trim_start_matches("/repos/").trim_end_matches("/issues");
             (201, format!(r#"{{"number":7,"html_url":"https://github.com/{repo}/issues/7"}}"#))
         },
+        ("PATCH", "/repos/lorenzolfm/homelab/issues/9") => {
+            let sent: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(sent, serde_json::json!({"state": "open"}));
+            (200, "{}".to_owned())
+        },
+        ("POST", "/repos/lorenzolfm/homelab/issues/9/comments") => {
+            let sent: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert!(!sent["body"].as_str().unwrap().contains("garimpo-sentinel:v1"));
+            (
+                201,
+                r#"{"html_url":"https://github.com/lorenzolfm/homelab/issues/9#issuecomment-1"}"#
+                    .to_owned(),
+            )
+        },
         _ => (404, format!(r#"{{"message":"no route for {method} {path}"}}"#)),
     }
+}
+
+fn attic_issue(state: &str, state_reason: Option<&str>, updated_at: &str) -> String {
+    let config = sentinel::config::parse(CONFIG).unwrap();
+    let probe = &config.log_probes()[0];
+    let subject = sentinel::finding::Subject::from_label(Some("attic"));
+    let fingerprint = sentinel::fingerprint::Fingerprint::of(
+        sentinel::finding::ProbeKind::Logs,
+        probe.name(),
+        &subject,
+        &[],
+    );
+    let body =
+        format!("attic logs errors\n\n{}", sentinel::ledger::marker(fingerprint, probe.name()));
+    serde_json::json!([{"number": 9, "html_url": "https://github.com/lorenzolfm/homelab/issues/9",
+        "body": body, "user": {"login": LOGIN}, "labels": [{"name": "sentinel"}],
+        "state": state, "state_reason": state_reason,
+        "created_at": "2026-12-01T00:00:00Z", "updated_at": updated_at}])
+    .to_string()
+}
+
+fn with_homelab_ledger(
+    method: &str,
+    target: &str,
+    body: &str,
+    ledger: fn() -> String,
+) -> (u16, String) {
+    if method == "GET" && target.starts_with("/repos/lorenzolfm/homelab/issues?") {
+        return (200, ledger());
+    }
+    if target.starts_with("/api/alertmanager/") {
+        return (200, "[]".to_owned());
+    }
+    if target.contains("/uid/mimir/") {
+        return (200, vector(&[]));
+    }
+    homelab(method, target, body)
+}
+
+fn writes(fake: &Fake) -> Vec<(String, String)> {
+    fake.seen()
+        .into_iter()
+        .filter(|seen| seen.method != "GET")
+        .map(|seen| (seen.method, seen.target))
+        .collect()
 }
 
 fn client(url: &str, accept: &'static str) -> crate::sentinel::http::Client {
@@ -357,4 +416,175 @@ async fn a_failing_probe_is_reported_and_the_rest_still_run() {
     assert!(!outcome.clean());
     assert_eq!(outcome.findings, 2);
     assert!(out.contains("! probe stuck: grafana:"), "{out}");
+}
+
+#[tokio::test]
+async fn a_fixed_issue_that_comes_back_is_reopened_with_a_regression_comment() {
+    fn route(method: &str, target: &str, body: &str) -> (u16, String) {
+        with_homelab_ledger(method, target, body, || {
+            attic_issue("closed", Some("completed"), "2026-12-12T00:00:00Z")
+        })
+    }
+    let fake = Fake::start(route).await;
+    let (outcome, out) = run(&fake, true).await;
+    let outcome = outcome.unwrap();
+    assert!(outcome.clean(), "{out}");
+    assert_eq!(outcome.tally.reopened, 1, "{out}");
+    assert_eq!(
+        writes(&fake),
+        [
+            ("PATCH".to_owned(), "/repos/lorenzolfm/homelab/issues/9".to_owned()),
+            ("POST".to_owned(), "/repos/lorenzolfm/homelab/issues/9/comments".to_owned()),
+        ]
+    );
+    assert!(out.contains("reopen   lorenzolfm/homelab#9"), "{out}");
+    assert!(out.contains("-> https://github.com/lorenzolfm/homelab/issues/9#issuecomment-1"));
+}
+
+#[tokio::test]
+async fn an_open_issue_quiet_for_a_day_gets_a_recurrence_comment_and_a_fresh_one_is_kept() {
+    fn stale(method: &str, target: &str, body: &str) -> (u16, String) {
+        with_homelab_ledger(method, target, body, || {
+            attic_issue("open", None, "2026-12-11T00:00:00Z")
+        })
+    }
+    fn fresh(method: &str, target: &str, body: &str) -> (u16, String) {
+        with_homelab_ledger(method, target, body, || {
+            attic_issue("open", None, "2026-12-12T23:00:00Z")
+        })
+    }
+    let fake = Fake::start(stale).await;
+    let (outcome, out) = run(&fake, true).await;
+    assert_eq!(outcome.unwrap().tally.commented, 1, "{out}");
+    assert_eq!(
+        writes(&fake),
+        [("POST".to_owned(), "/repos/lorenzolfm/homelab/issues/9/comments".to_owned())]
+    );
+    let fake = Fake::start(fresh).await;
+    let (outcome, out) = run(&fake, true).await;
+    assert_eq!(outcome.unwrap().tally.kept, 1, "{out}");
+    assert!(out.contains("keep     lorenzolfm/homelab#9"), "{out}");
+    assert_eq!(writes(&fake), []);
+}
+
+#[tokio::test]
+async fn a_failed_write_is_reported_counted_and_leaves_the_sweep_unclean() {
+    fn route(method: &str, target: &str, body: &str) -> (u16, String) {
+        if method == "POST" {
+            return (500, r#"{"message":"down"}"#.to_owned());
+        }
+        homelab(method, target, body)
+    }
+    let fake = Fake::start(route).await;
+    let (outcome, out) = run(&fake, true).await;
+    let outcome = outcome.unwrap();
+    assert_eq!(outcome.action_failures, 2);
+    assert!(!outcome.clean());
+    assert!(
+        out.contains("    ! github: /repos/lorenzolfm/garimpo/issues: 500 Internal Server Error"),
+        "{out}"
+    );
+    assert!(out.contains(", 2 failed"), "{out}");
+}
+
+#[tokio::test]
+async fn unreadable_alerts_fail_the_alert_probe_and_a_given_login_skips_the_user_lookup() {
+    fn route(method: &str, target: &str, body: &str) -> (u16, String) {
+        if target.starts_with("/api/alertmanager/") {
+            return (503, "unavailable".to_owned());
+        }
+        homelab(method, target, body)
+    }
+    let fake = Fake::start(route).await;
+    let config = sentinel::config::parse(CONFIG).unwrap();
+    let grafana = crate::sentinel::grafana::Grafana::new(client(&fake.url, "application/json"));
+    let github = crate::sentinel::github::GitHub::new(client(&fake.url, "application/json"));
+    let clients =
+        crate::sentinel::sweep::Clients { grafana: &grafana, github: &github, login: Some(LOGIN) };
+    let mut out = Vec::new();
+    let options = crate::sentinel::sweep::Options::default();
+    let outcome =
+        crate::sentinel::sweep::sweep(&config, &clients, now(), options, &mut out).await.unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(outcome.probe_failures, 1);
+    assert!(out.contains("! probe alerts: grafana: /api/alertmanager/grafana/api/v2/alerts: 503"));
+    assert!(fake.seen().iter().all(|seen| seen.target != "/user"));
+}
+
+#[tokio::test]
+async fn only_the_first_subjects_of_a_log_probe_have_their_lines_sampled() {
+    fn route(method: &str, target: &str, body: &str) -> (u16, String) {
+        if target.starts_with("/api/datasources/proxy/uid/loki/loki/api/v1/query?")
+            && !target.contains("offset")
+        {
+            let names: Vec<String> = (0..25).map(|index| format!("service-{index:02}")).collect();
+            let series: Vec<(&str, &str, &str)> =
+                names.iter().map(|name| ("service_name", name.as_str(), "30")).collect();
+            return (200, vector(&series));
+        }
+        homelab(method, target, body)
+    }
+    let fake = Fake::start(route).await;
+    let (outcome, out) = run(&fake, false).await;
+    assert_eq!(outcome.unwrap().findings, 27, "{out}");
+    let sampled = fake.seen().iter().filter(|seen| seen.target.contains("/query_range?")).count();
+    assert_eq!(sampled, crate::sentinel::sweep::SAMPLED_SUBJECTS_MAX);
+}
+
+#[tokio::test]
+async fn a_ledger_of_more_than_its_bound_is_refused() {
+    fn route(_: &str, _: &str, _: &str) -> (u16, String) {
+        let issue = serde_json::json!({"number": 1, "html_url": "https://x/1", "body": "",
+            "user": {"login": "someone"}, "labels": [], "state": "open",
+            "created_at": "2026-12-12T00:00:00Z", "updated_at": "2026-12-12T00:00:00Z"});
+        (200, serde_json::Value::Array(vec![issue; 100]).to_string())
+    }
+    let fake = Fake::start(route).await;
+    let github = crate::sentinel::github::GitHub::new(client(&fake.url, "application/json"));
+    let repo = sentinel::config::Repo::parse("lorenzolfm/homelab").unwrap();
+    let error = github.ledger(&repo, LOGIN).await.unwrap_err().to_string();
+    assert_eq!(error, "github: lorenzolfm/homelab holds more than 5000 sentinel issues");
+    assert_eq!(fake.seen().len(), crate::sentinel::github::PAGES_MAX);
+}
+
+#[tokio::test]
+async fn a_server_that_never_answers_times_out() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let held = tokio::spawn(async move {
+        let mut streams = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            streams.push(stream);
+        }
+    });
+    let timeout = std::time::Duration::from_millis(200);
+    let github = crate::sentinel::github::GitHub::new(
+        client(&format!("http://{address}"), "application/json").with_timeout(timeout),
+    );
+    let error = github.login().await.unwrap_err().to_string();
+    held.abort();
+    assert_eq!(error, "github: no answer within 200ms");
+}
+
+#[test]
+fn a_token_file_is_trimmed_bounded_and_must_hold_one_token() {
+    let directory = std::env::temp_dir().join(format!("garimpo-sentinel-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = directory.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let read = |path: &std::path::Path| crate::sentinel::http::Token::read(path).map(|_| ());
+    assert!(read(&write("good", b"  ghp_abc\n")).is_ok());
+    let limit = crate::sentinel::http::TOKEN_FILE_BYTES_MAX;
+    assert!(read(&write("at-limit", &vec![b'a'; limit])).is_ok());
+    let over = read(&write("over", &vec![b'a'; limit + 1])).unwrap_err().to_string();
+    assert!(over.ends_with(&format!("over {limit} bytes")), "{over}");
+    let binary = read(&write("binary", &[0xff, 0xfe])).unwrap_err().to_string();
+    assert!(binary.ends_with("not UTF-8"), "{binary}");
+    assert_eq!(read(&write("blank", b" \n")).unwrap_err().to_string(), "token: empty");
+    assert!(read(&write("two", b"a b")).is_err());
+    assert!(read(&directory.join("missing")).is_err());
+    std::fs::remove_dir_all(&directory).unwrap();
 }
