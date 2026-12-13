@@ -58,6 +58,7 @@
             fileset = pkgs.lib.fileset.unions [
               cargoFiles
               ./examples
+              ./deploy/homelab/sentinel.yaml
               (pkgs.lib.fileset.fileFilter (file: file.name == "clippy.toml") ./.)
             ];
           };
@@ -69,6 +70,7 @@
               ./.cargo/config.toml
               ./.config/nextest.toml
               ./examples
+              ./deploy/homelab/sentinel.yaml
               ./fuzz/corpus
             ];
           };
