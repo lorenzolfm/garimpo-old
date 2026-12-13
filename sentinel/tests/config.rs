@@ -417,7 +417,11 @@ fn the_homelab_example_exposes_every_parsed_field() {
     assert_eq!(metric.datasource_uid().as_str(), "mimir");
     assert_eq!(
         metric.promql().as_str(),
-        "sum by (namespace, container) (increase(kube_pod_container_status_restarts_total[1h]))"
+        concat!(
+            "sum by (namespace, container) (\n",
+            "  increase(kube_pod_container_status_restarts_total[1h])\n",
+            ")",
+        )
     );
     assert_eq!(metric.comparison(), sentinel::config::Comparison::AtLeast);
     assert!((metric.threshold() - 3.0).abs() < f64::EPSILON);
