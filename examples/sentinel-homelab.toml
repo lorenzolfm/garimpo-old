@@ -63,7 +63,10 @@ kubectl -n <namespace> logs <pod> --previous"""
 [[metric_probe]]
 name = "container-restarts"
 datasource_uid = "mimir"
-promql = 'sum by (namespace, container) (increase(kube_pod_container_status_restarts_total[1h]))'
+promql = '''
+sum by (namespace, container) (
+  increase(kube_pod_container_status_restarts_total[1h])
+)'''
 op = ">="
 threshold = 3
 identity_labels = ["namespace", "container"]

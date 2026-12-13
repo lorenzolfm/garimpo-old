@@ -618,3 +618,35 @@ fn a_client_prints_its_endpoint_and_never_its_token() {
     assert!(printed.contains("Token([REDACTED])"), "{printed}");
     assert!(!printed.contains("s3cret-token"), "{printed}");
 }
+
+fn embedded_toml(manifest: &str) -> String {
+    let mut lines = manifest.lines().skip_while(|line| *line != "  sentinel.toml: |").skip(1);
+    let mut toml = Vec::new();
+    for line in lines.by_ref() {
+        if line.is_empty() {
+            toml.push("");
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("    ") else {
+            break;
+        };
+        toml.push(rest);
+    }
+    while toml.last() == Some(&"") {
+        toml.pop();
+    }
+    toml.join("\n")
+}
+
+#[test]
+fn the_homelab_cron_job_runs_the_example_config_verbatim() {
+    let manifest = include_str!("../../deploy/homelab/sentinel.yaml");
+    let example = include_str!("../../examples/sentinel-homelab.toml");
+    let embedded = embedded_toml(manifest);
+    assert_ne!(embedded, "");
+    assert_eq!(embedded, example.trim_end());
+    let config = sentinel::config::parse(&embedded).unwrap();
+    assert!(config.probe_count() > 0);
+    assert!(manifest.contains("                - sentinel\n                - sweep\n"));
+    assert!(manifest.contains("concurrencyPolicy: Forbid"));
+}

@@ -36,9 +36,16 @@ All manifests live under `deploy/homelab/` with zero inline comments (enforced b
 - **`ingress.yaml`** (`Ingress` `tailscale-garimpo`): private Tailscale Ingress
   (`ingressClassName: tailscale`, no Funnel) exposing `garimpo-web:3000` at
   `https://garimpo.tail174781.ts.net`.
-- **`secrets.example.yaml`** (`Secret` template `garimpo-secrets`): reference listing the six
-  required Secret keys (`DATABASE_URL`, four 32-byte base64 cipher keys, one 64-byte base64
-  blind-index key). Never apply this file directly; seal real values with `kubeseal`.
+- **`secrets.example.yaml`** (`Secret` templates `garimpo-secrets` and
+  `garimpo-sentinel-secrets`): reference listing the six required Secret keys (`DATABASE_URL`,
+  four 32-byte base64 cipher keys, one 64-byte base64 blind-index key), plus Sentinel's two token
+  files. Never apply this file directly; seal real values with `kubeseal`.
+- **`sentinel.yaml`** (`ConfigMap`, `CronJob`, `NetworkPolicy` `garimpo-sentinel`): runs
+  `garimpo sentinel sweep --act` every 15 minutes (`concurrencyPolicy: Forbid`, no retries, a
+  10-minute deadline) with the same image and hardening as `garimpo`, no ServiceAccount token, and
+  no ingress. It egresses only to DNS, `grafana:3000` and public addresses on `:443`
+  (`api.github.com`). The `ConfigMap` embeds `examples/sentinel-homelab.toml` verbatim, and a
+  test keeps the two equal. See [design note 007](design/007-sentinel.md).
 
 ### Security Posture & Configuration Notes
 
@@ -260,6 +267,45 @@ Open `https://garimpo.tail174781.ts.net` in your browser and confirm the control
 loads with the green `gRPC: pong` status badge (proving end-to-end Tailscale Ingress,
 `garimpo-web`, `garimpo:50051`, and `NetworkPolicy` connectivity). Save the admin email and
 password from Step 5 for `AdminService` (`:50052`) and the upcoming web sign-in UI.
+
+## Step 7: Sentinel
+
+Sentinel reads Grafana and files GitHub issues (see [design note 007](design/007-sentinel.md)).
+It needs two tokens, kept as files in `garimpo-sentinel-secrets`:
+
+1. **`grafana-token`:** in Grafana, create a service account with the `Viewer` role and add a
+   token. Viewer can query the datasource proxy and read Grafana-managed alerts; it cannot change
+   anything.
+2. **`github-token`:** a fine-grained personal access token limited to the repositories that
+   `sentinel.toml` routes to (`lorenzolfm/homelab`, `lorenzolfm/garimpo`, `lorenzolfm/elo`,
+   `lorenzolfm/serialmint`, `lorenzolfm/despesas`) with only **Issues: read and write**. Sentinel
+   trusts only issues authored by this token's login, so other people cannot steer it by
+   pasting its marker. Create the `sentinel` label in each repository once.
+
+Seal both into `garimpo-sentinel-secrets` with `kubeseal`, as in Step 3.
+
+In `lorenzolfm/homelab`, let the Sentinel pod reach Grafana: add
+`podSelector: { matchLabels: { app: garimpo-sentinel } }` (in `namespace: default`) to
+`apps/grafana/netpol.yaml`'s `grafana-allow` ingress rule for TCP port `3000`.
+
+Then apply, and run one sweep now instead of waiting for the schedule:
+
+```sh
+kubectl apply -f deploy/homelab/sentinel.yaml
+kubectl create job --from=cronjob/garimpo-sentinel sentinel-now -n default
+kubectl logs job/sentinel-now -n default --follow
+```
+
+The log prints the plan: one line per finding with `open`, `comment`, `reopen`, `keep` or
+`hold` and the reason for a hold, followed by the link of each issue written. To preview without
+writing, run the same binary with `sentinel sweep --bodies` (no `--act`) and the four
+`SENTINEL_CONFIG`, `GRAFANA_URL`, `GRAFANA_TOKEN_FILE` and `GITHUB_TOKEN_FILE` variables set.
+A job fails when a probe could not be read or a write failed, so the CronJob's failed-job history
+shows a sweep that went blind.
+
+To quiet a finding, close its issue as **not planned**; Sentinel never touches it again. Closing
+it as **completed** means "fixed", and a recurrence reopens it as a regression. For a standing
+mute, add a `[[mute]]` to `examples/sentinel-homelab.toml` and `deploy/homelab/sentinel.yaml`.
 
 ## Operational Commands
 
