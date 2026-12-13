@@ -293,14 +293,6 @@ fn tls_config() -> Result<rustls::ClientConfig, Error> {
         .with_no_client_auth())
 }
 
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 async fn on_stream<S>(
     stream: S,
     request: http::Request<http_body_util::Full<bytes::Bytes>>,
@@ -312,7 +304,7 @@ where
     let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
         .await
         .map_err(|error| Error::Protocol { message: error.to_string() })?;
-    let driver = AbortOnDrop(tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         if let Err(error) = connection.await {
             tracing::debug!(%error, "a sentinel http connection ended");
         }
@@ -327,7 +319,6 @@ where
         limited.collect().await.map_err(|error| Error::Protocol { message: error.to_string() })?;
     let body = collected.to_bytes();
     assert!(body.len() <= RESPONSE_BYTES_MAX);
-    drop(driver);
     Ok(Response { status, body })
 }
 

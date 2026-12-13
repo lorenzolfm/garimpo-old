@@ -548,22 +548,24 @@ async fn a_ledger_of_more_than_its_bound_is_refused() {
 }
 
 #[tokio::test]
-async fn a_server_that_never_answers_times_out() {
+async fn a_server_that_never_answers_times_out_and_its_connection_is_closed() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let (closed, was_closed) = tokio::sync::oneshot::channel();
     let held = tokio::spawn(async move {
-        let mut streams = Vec::new();
-        while let Ok((stream, _)) = listener.accept().await {
-            streams.push(stream);
-        }
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buffer = vec![0_u8; 4096];
+        while stream.read(&mut buffer).await.is_ok_and(|read| read > 0) {}
+        closed.send(()).unwrap();
     });
     let timeout = std::time::Duration::from_millis(200);
     let github = crate::sentinel::github::GitHub::new(
         client(&format!("http://{address}"), "application/json").with_timeout(timeout),
     );
     let error = github.login().await.unwrap_err().to_string();
-    held.abort();
     assert_eq!(error, "github: no answer within 200ms");
+    tokio::time::timeout(std::time::Duration::from_secs(5), was_closed).await.unwrap().unwrap();
+    held.await.unwrap();
 }
 
 #[test]
